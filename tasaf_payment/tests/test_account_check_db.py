@@ -169,15 +169,21 @@ class AccountCheckDbTest(TestCase):
     def test_old_checks_are_pruned(self):
         from datetime import datetime, timedelta, timezone
         from tasaf_payment.models import AccountCheckJob, AccountCheckRow
-        old, waiting, recent = self.job(), self.job(), self.job()
+        unsent_old, unsent_new, done_old, done_new, waiting = (self.job() for _ in range(5))
         self.send(waiting)
-        long_ago = datetime.now(tz=timezone.utc) - timedelta(days=91)
-        AccountCheckJob.objects.filter(id__in=[old.id, waiting.id]).update(created_at=long_ago)
-        self.assertEqual([r['id'] for r in account_check.prune()], [old.id])
-        self.assertTrue(AccountCheckJob.objects.filter(id=old.id).exists())
+        AccountCheckJob.objects.filter(id__in=[done_old.id, done_new.id]).update(status=AccountCheckStatus.DONE)
+        now = datetime.now(tz=timezone.utc)
+        AccountCheckJob.objects.filter(id=unsent_old.id).update(created_at=now - timedelta(days=8))
+        AccountCheckJob.objects.filter(id=unsent_new.id).update(created_at=now - timedelta(days=6))
+        AccountCheckJob.objects.filter(id=done_old.id).update(created_at=now - timedelta(days=31))
+        AccountCheckJob.objects.filter(id=done_new.id).update(created_at=now - timedelta(days=20))
+        AccountCheckJob.objects.filter(id=waiting.id).update(created_at=now - timedelta(days=100))
+
+        ours = {unsent_old.id, unsent_new.id, done_old.id, done_new.id, waiting.id}
+        self.assertEqual({r['id'] for r in account_check.prune()} & ours, {unsent_old.id, done_old.id})
+        self.assertTrue(AccountCheckJob.objects.filter(id=unsent_old.id).exists())
         account_check.prune(apply=True)
-        self.assertFalse(AccountCheckJob.objects.filter(id=old.id).exists())
-        self.assertFalse(AccountCheckRow.objects.filter(job_id=old.id).exists())
-        self.assertEqual(set(AccountCheckJob.objects.filter(id__in=[old.id, waiting.id, recent.id])
-                             .values_list('id', flat=True)), {waiting.id, recent.id})
+        self.assertFalse(AccountCheckRow.objects.filter(job_id__in=[unsent_old.id, done_old.id]).exists())
+        self.assertEqual(set(AccountCheckJob.objects.filter(id__in=ours).values_list('id', flat=True)),
+                         {unsent_new.id, done_new.id, waiting.id})
 

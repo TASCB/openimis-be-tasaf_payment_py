@@ -420,16 +420,26 @@ def complete(job_id):
 
 def retention_days():
     from tasaf_payment.apps import TasafPaymentConfig
-    return int(getattr(TasafPaymentConfig, 'account_check_retention_days', 90) or 90)
+    return int(getattr(TasafPaymentConfig, 'account_check_retention_days', 30) or 30)
 
 
-def prune(days=None, apply=False):
+def unsent_retention_days():
+    from tasaf_payment.apps import TasafPaymentConfig
+    return int(getattr(TasafPaymentConfig, 'account_check_unsent_retention_days', 7) or 7)
+
+
+def prune(days=None, apply=False, unsent_days=None):
     from datetime import timedelta
+    from django.db.models import Q
     from tasaf_payment.models import GepgVerificationItem, GepgVerificationRequest, TipsLookupRequest
 
-    cutoff = datetime.now(tz=timezone.utc) - timedelta(days=days or retention_days())
-    old = AccountCheckJob.objects.filter(created_at__lt=cutoff).exclude(status=AccountCheckStatus.SENT)
-    rows = list(old.values('id', 'uuid', 'file_name', 'created_by', 'created_at', 'row_count'))
+    now = datetime.now(tz=timezone.utc)
+    cutoff = now - timedelta(days=days or retention_days())
+    unsent_cutoff = now - timedelta(days=unsent_days or unsent_retention_days())
+    old = AccountCheckJob.objects.filter(
+        Q(status__in=[AccountCheckStatus.DONE, AccountCheckStatus.CANCELLED], created_at__lt=cutoff)
+        | Q(status=AccountCheckStatus.VALIDATED, created_at__lt=unsent_cutoff))
+    rows = list(old.values('id', 'uuid', 'file_name', 'status', 'created_by', 'created_at', 'row_count'))
     if apply and rows:
         ids = [r['id'] for r in rows]
         with transaction.atomic():
@@ -438,7 +448,8 @@ def prune(days=None, apply=False):
             GepgVerificationRequest.objects.filter(check_job_id__in=ids).delete()
             TipsLookupRequest.objects.filter(check_job_id__in=ids).delete()
             AccountCheckJob.objects.filter(id__in=ids).delete()
-        logger.info("Account checks pruned: %d job(s) older than %s", len(rows), cutoff.date())
+        logger.info("Account checks pruned: %d job(s) (finished before %s, unsent before %s)",
+                    len(rows), cutoff.date(), unsent_cutoff.date())
     return rows
 
 

@@ -25,7 +25,8 @@ DEFAULT_CONFIG = {
     "gql_account_check_perms":           ["270104"],
     "account_check_max_rows": 50000,
     "account_check_max_mb": 10,
-    "account_check_retention_days": 90,
+    "account_check_retention_days": 30,
+    "account_check_unsent_retention_days": 7,
     # Entity 02: Pre-audit
     "gql_pre_audit_search_perms":        ["270202"],
     "gql_run_pre_audit_perms":           ["270201"],
@@ -195,7 +196,8 @@ class TasafPaymentConfig(AppConfig):
     gql_account_check_perms = None
     account_check_max_rows = 50000
     account_check_max_mb = 10
-    account_check_retention_days = 90
+    account_check_retention_days = 30
+    account_check_unsent_retention_days = 7
     gepg_message_format = 'XML'
     gepg_send_max_attempts = 3
     gepg_send_backoff_seconds = 2
