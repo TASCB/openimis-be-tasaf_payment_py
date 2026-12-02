@@ -187,3 +187,44 @@ class AccountCheckDbTest(TestCase):
         self.assertEqual(set(AccountCheckJob.objects.filter(id__in=ours).values_list('id', flat=True)),
                          {unsent_new.id, done_new.id, waiting.id})
 
+    def big_job(self, n=300):
+        lines = ['HHID,Name,Account number,FSP'] + [f'P3-{i},Asha Juma Mrisho,0333{i:06d},CRDB' for i in range(n)]
+        return account_check.create_job(self.user, 'big.csv', '\n'.join(lines).encode())
+
+    def test_rows_are_stored_with_empty_text_not_null(self):
+        job = account_check.create_job(self.user, 'x.csv', 'HHID,Name,Account number,FSP\n'
+                                       ',"Asha ""A"", Juma",0111999888,CRDB\nP3-2,,0111999777,CRDB\n'.encode())
+        rows = list(job.rows.order_by('row_number').values(
+            'row_number', 'hhid', 'name', 'account_number', 'fsp_code', 'provider_name', 'reason', 'problem',
+            'result', 'gepg_item_id', 'match_score'))
+        self.assertEqual(rows[0], {
+            'row_number': 2, 'hhid': '', 'name': 'Asha "A", Juma', 'account_number': '0111999888', 'fsp_code': 'CRDB',
+            'provider_name': '', 'reason': '', 'problem': '', 'result': AccountCheckResult.WAITING,
+            'gepg_item_id': None, 'match_score': None})
+        self.assertEqual((rows[1]['result'], rows[1]['problem']), (AccountCheckResult.INVALID, 'No name'))
+
+    def test_a_large_answer_is_applied_in_a_few_queries(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from tasaf_payment.gepg import inbound
+        job = self.big_job()
+        request = self.send(job)
+        with CaptureQueriesContext(connection) as queries, self.captureOnCommitCallbacks(execute=False):
+            ok, _ = inbound.handle(answer(request, [('ASHA JUMA MRISHO', '7101', 'Successful')] * 300))
+        self.assertTrue(ok)
+        self.assertLess(len(queries), 30)
+        self.assertEqual(job.rows.filter(result=AccountCheckResult.VERIFIED).count(), 300)
+        self.assertEqual(request.items.filter(status=GepgItemStatus.ANSWERED, decision='VERIFIED',
+                                              acc_name='ASHA JUMA MRISHO').count(), 300)
+
+    def test_expiry_releases_a_large_check_in_a_few_queries(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from tasaf_payment.gepg.sweeper import release_request
+        job = self.big_job()
+        request = self.send(job)
+        with CaptureQueriesContext(connection) as queries, self.captureOnCommitCallbacks(execute=False):
+            release_request(request, 'No GePG answer within 6 hours', self.user)
+        self.assertLess(len(queries), 30)
+        self.assertEqual(job.rows.filter(result=AccountCheckResult.NO_ANSWER).count(), 300)
+        self.assertEqual(request.items.filter(status=GepgItemStatus.EXPIRED).count(), 300)

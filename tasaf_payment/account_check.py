@@ -134,6 +134,27 @@ def _problem(row, provider, seen, table, lookups):
     return ''
 
 
+COPY_FIELDS = ('job', 'row_number', 'hhid', 'name', 'account_number', 'fsp', 'fsp_code', 'fsp_type', 'problem',
+               'result', 'provider_name', 'reason')
+
+
+def _store_rows(rows):
+    from django.db import connection
+    if connection.vendor != 'postgresql':
+        AccountCheckRow.objects.bulk_create(rows, batch_size=2000)
+        return
+    meta, quote = AccountCheckRow._meta, connection.ops.quote_name
+    attnames = [meta.get_field(f).attname for f in COPY_FIELDS]
+    out = io.StringIO()
+    writer = csv.writer(out, quoting=csv.QUOTE_ALL)  # quoted '' is an empty string, not NULL
+    for row in rows:
+        writer.writerow([getattr(row, a) for a in attnames])
+    out.seek(0)
+    columns = ', '.join(quote(meta.get_field(f).column) for f in COPY_FIELDS)
+    with connection.cursor() as cursor:
+        cursor.cursor.copy_expert(f'COPY {quote(meta.db_table)} ({columns}) FROM STDIN WITH (FORMAT csv)', out)
+
+
 def create_job(user, file_name, content):
     from tasaf_payment import prefixes
 
@@ -163,7 +184,7 @@ def create_job(user, file_name, content):
             valid_count=sum(1 for r in rows if not r.problem))
         for row in rows:
             row.job = job
-        AccountCheckRow.objects.bulk_create(rows, batch_size=2000)
+        _store_rows(rows)
     logger.info("Account check %s: %d row(s), %d valid", job.uuid, job.row_count, job.valid_count)
     return job
 
@@ -331,15 +352,14 @@ def send(user, job_uuid):
 
 # ── GePG answers ────────────────────────────────────────────────────────────
 
-def apply_answer(item, code, desc, name, retry_codes):
+ROW_ANSWER_FIELDS = ['provider_name', 'answered_at', 'result', 'reason', 'match_score']
+
+
+def _decide(row, code, desc, name, retry_codes, now):
     from tasaf_payment import name_match
     from tasaf_payment.gepg import message as gepg_message
 
-    row = AccountCheckRow.objects.filter(gepg_item=item).first()
-    if row is None:
-        item.decision = 'IGNORED'
-        return
-    row.provider_name, row.answered_at = name[:150], datetime.now(tz=timezone.utc)
+    row.provider_name, row.answered_at = name[:150], now
     if code in retry_codes:
         row.result, row.reason = AccountCheckResult.PROVIDER_ERROR, f'GePG {code}: {desc or "not checked"}'[:255]
     elif code != gepg_message.SUCCESS or not name:
@@ -352,8 +372,46 @@ def apply_answer(item, code, desc, name, retry_codes):
                       name_match.MANUAL: AccountCheckResult.REVIEW}.get(match.decision,
                                                                        AccountCheckResult.NAME_MISMATCH)
         row.reason = '' if row.result == AccountCheckResult.VERIFIED else match.reason.replace('_', ' ').lower()
-    row.save()
-    item.decision = row.result[:10]
+
+
+def bulk_set(objs, fields, batch_size=2000):
+    """bulk_update as one UPDATE … FROM (VALUES …) per batch."""
+    from django.db import connection
+    if not objs:
+        return
+    model = type(objs[0])
+    if connection.vendor != 'postgresql':
+        model.objects.bulk_update(objs, fields, batch_size=batch_size)
+        return
+    meta, quote = model._meta, connection.ops.quote_name
+    columns = [meta.get_field(f) for f in fields]
+    casts = [meta.pk.rel_db_type(connection)] + [c.db_type(connection) for c in columns]
+    values_row = '(' + ', '.join(f'%s::{cast}' for cast in casts) + ')'
+    assign = ', '.join(f'{quote(c.column)} = v.{quote(c.column)}' for c in columns)
+    names = ', '.join([quote('pk__')] + [quote(c.column) for c in columns])
+    with connection.cursor() as cursor:
+        for start in range(0, len(objs), batch_size):
+            part = objs[start:start + batch_size]
+            params = [value for obj in part for value in
+                      [obj.pk] + [c.get_db_prep_save(getattr(obj, c.attname), connection) for c in columns]]
+            cursor.execute(f'UPDATE {quote(meta.db_table)} AS t SET {assign} '
+                           f'FROM (VALUES {", ".join([values_row] * len(part))}) AS v({names}) '
+                           f'WHERE t.{quote(meta.pk.column)} = v.{quote("pk__")}', params)
+
+
+def apply_answers(answers, retry_codes):
+    """GePG's answers [(item, code, desc, name)] for check rows, read once and written in batches."""
+    rows = {r.gepg_item_id: r for r in AccountCheckRow.objects.filter(gepg_item_id__in=[a[0].id for a in answers])}
+    now, changed = datetime.now(tz=timezone.utc), []
+    for item, code, desc, name in answers:
+        row = rows.get(item.id)
+        if row is None:
+            item.decision = 'IGNORED'
+            continue
+        _decide(row, code, desc, name, retry_codes, now)
+        item.decision = row.result[:10]
+        changed.append(row)
+    bulk_set(changed, ROW_ANSWER_FIELDS)
 
 
 def apply_tips_answer(item, result):

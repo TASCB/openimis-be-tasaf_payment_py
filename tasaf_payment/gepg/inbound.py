@@ -14,7 +14,10 @@ def _retry_codes():
     return {str(c) for c in (TasafPaymentConfig.gepg_retry_codes or [])}
 
 
-def _apply_item(item, entry, acc_verif_id):
+ITEM_ANSWER_FIELDS = ['acc_name', 'acc_sts_code', 'acc_sts_desc', 'answered_at', 'status', 'decision']
+
+
+def _apply_item(item, entry, acc_verif_id, checks):
     from tasaf_payment.models import GepgItemStatus, VerificationStatus
     from tasaf_payment.services import MuseVerificationInboundService
 
@@ -26,8 +29,7 @@ def _apply_item(item, entry, acc_verif_id):
     item.status = GepgItemStatus.ANSWERED
 
     if item.payment_account_id is None:
-        from tasaf_payment.account_check import apply_answer
-        apply_answer(item, code, desc, name, _retry_codes())
+        checks.append((item, code, desc, name))
         return
 
     account = item.payment_account
@@ -71,19 +73,25 @@ def handle(payload):
                 return False, f'Unknown AccVerifId {acc_verif_id!r}'
             items = {i.item_id: i for i in request.items.select_related('payment_account')}
             applied = duplicates = unmatched = 0
+            checks = []
             for entry in gepg_message.items_of(resp):
                 item = items.get(str(entry.get('AccVerifItemId') or ''))
                 if not item or str(entry.get('AccNum') or '') != item.acc_num:
                     unmatched += 1
-                    logger.warning("GePG inbound %s: no item %r with AccNum %r", acc_verif_id,
-                                   entry.get('AccVerifItemId'), entry.get('AccNum'))
+                    logger.warning("GePG inbound %s: no item %r with that account number", acc_verif_id,
+                                   entry.get('AccVerifItemId'))
                     continue
                 if item.status == GepgItemStatus.ANSWERED:
                     duplicates += 1
                     continue
-                _apply_item(item, entry, acc_verif_id)
-                item.save()
+                _apply_item(item, entry, acc_verif_id, checks)
+                if item.payment_account_id is not None:
+                    item.save()
                 applied += 1
+            if checks:
+                from tasaf_payment.account_check import apply_answers, bulk_set
+                apply_answers(checks, _retry_codes())
+                bulk_set([c[0] for c in checks], ITEM_ANSWER_FIELDS)
             if applied or request.status != GepgRequestStatus.ANSWERED:
                 request.status = GepgRequestStatus.ANSWERED
                 request.status_desc = answered_desc((i.status, i.decision) for i in items.values())

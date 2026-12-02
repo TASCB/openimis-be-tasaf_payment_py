@@ -66,16 +66,17 @@ def _withdraw(account, problem, at, user):
 
 
 def release_items(items, reason, user):
-    from tasaf_payment.models import GepgItemStatus, PaymentAccount, VerificationStatus
+    from tasaf_payment.models import GepgItemStatus, GepgVerificationItem, PaymentAccount, VerificationStatus
     checks = [i for i in items if i.payment_account_id is None]
     if checks:
         from tasaf_payment.account_check import release
         release(checks, reason)
+        for item in checks:
+            item.status, item.acc_sts_desc = GepgItemStatus.RELEASED, reason[:255]
+        GepgVerificationItem.objects.filter(id__in=[i.id for i in checks]).update(
+            status=GepgItemStatus.RELEASED, acc_sts_desc=reason[:255])
     for item in items:
         if item.payment_account_id is None:
-            item.status = GepgItemStatus.RELEASED
-            item.acc_sts_desc = reason[:255]
-            item.save(update_fields=['status', 'acc_sts_desc'])
             continue
         account = PaymentAccount.objects.select_for_update().get(pk=item.payment_account_id)
         sent = (account.json_ext or {}).get('verification_sent') or {}
