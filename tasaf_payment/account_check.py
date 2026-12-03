@@ -414,17 +414,13 @@ def apply_answers(answers, retry_codes):
     bulk_set(changed, ROW_ANSWER_FIELDS)
 
 
-def apply_tips_answer(item, result):
+def _decide_tips(row, result, now):
     from tasaf_payment import name_match
     from tasaf_payment.tips import message as tips_message
 
-    row = AccountCheckRow.objects.filter(tips_item=item).first()
-    if row is None:
-        item.decision = 'IGNORED'
-        return
     name = (result.get('full_name') or '').strip()
     code, desc = result.get('error_code') or '', result.get('error_description') or ''
-    row.provider_name, row.answered_at = name[:150], datetime.now(tz=timezone.utc)
+    row.provider_name, row.answered_at = name[:150], now
     if result['outcome'] == tips_message.EMPTY:
         row.result, row.reason = AccountCheckResult.PROVIDER_ERROR, f'TIPS {code or "(no code)"}: not checked'[:255]
     elif result['outcome'] != tips_message.FOUND or not name:
@@ -437,8 +433,21 @@ def apply_tips_answer(item, result):
                       name_match.MANUAL: AccountCheckResult.REVIEW}.get(match.decision,
                                                                        AccountCheckResult.NAME_MISMATCH)
         row.reason = '' if row.result == AccountCheckResult.VERIFIED else match.reason.replace('_', ' ').lower()
-    row.save()
-    item.decision = row.result[:10]
+
+
+def apply_tips_answers(answers):
+    """TIPS answers [(item, result)] for check rows, read once and written in batches."""
+    rows = {r.tips_item_id: r for r in AccountCheckRow.objects.filter(tips_item_id__in=[a[0].id for a in answers])}
+    now, changed = datetime.now(tz=timezone.utc), []
+    for item, result in answers:
+        row = rows.get(item.id)
+        if row is None:
+            item.decision = 'IGNORED'
+            continue
+        _decide_tips(row, result, now)
+        item.decision = row.result[:10]
+        changed.append(row)
+    bulk_set(changed, ROW_ANSWER_FIELDS)
 
 
 def release_tips(items, reason):

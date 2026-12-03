@@ -228,3 +228,45 @@ class AccountCheckDbTest(TestCase):
         self.assertLess(len(queries), 30)
         self.assertEqual(job.rows.filter(result=AccountCheckResult.NO_ANSWER).count(), 300)
         self.assertEqual(request.items.filter(status=GepgItemStatus.EXPIRED).count(), 300)
+
+    def tips_lookup(self, n=300):
+        from tasaf_payment.models import AccountCheckJob, AccountCheckRow, TipsLookupItem, TipsLookupRequest
+        job = AccountCheckJob.objects.create(status=AccountCheckStatus.SENT, channel='TIPS', row_count=n)
+        request = TipsLookupRequest.objects.create(msg_id='TASAF_BIGCHECK', status='ACCEPTED', check_job=job,
+                                                   item_count=n)
+        items = TipsLookupItem.objects.bulk_create(TipsLookupItem(
+            request=request, identifier_type='MSISDN', identifier=f'0712{i:06d}', fsp_code='503') for i in range(n))
+        AccountCheckRow.objects.bulk_create(AccountCheckRow(job=job, row_number=i + 2, name='Asha Juma Mrisho',
+                                                            tips_item=item) for i, item in enumerate(items))
+        return job, request
+
+    def tips_results(self, n, name='ASHA JUMA MRISHO'):
+        from tasaf_payment.tips import message as tips_message
+        return [{'identifier_type': 'MSISDN', 'identifier': f'0712{i:06d}', 'fsp_code': '503',
+                 'outcome': tips_message.FOUND, 'full_name': name, 'lookup_id': f'L{i}', 'error_code': '',
+                 'error_description': ''} for i in range(n)]
+
+    def test_a_large_tips_answer_is_applied_in_a_few_queries(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from tasaf_payment.tips.inbound import apply_results
+        job, request = self.tips_lookup()
+        with CaptureQueriesContext(connection) as queries, self.captureOnCommitCallbacks(execute=False):
+            counts = apply_results(['TASAF_BIGCHECK'], self.tips_results(300), {})
+        self.assertEqual(counts, {'applied': 300, 'duplicate': 0, 'unmatched': 0})
+        self.assertLess(len(queries), 30)
+        self.assertEqual(job.rows.filter(result=AccountCheckResult.VERIFIED, provider_name='ASHA JUMA MRISHO').count(),
+                         300)
+        self.assertEqual(request.items.filter(status=GepgItemStatus.ANSWERED, decision='VERIFIED',
+                                              full_name='ASHA JUMA MRISHO').count(), 300)
+
+    def test_a_tips_answer_without_our_msg_id_still_finds_its_lookup(self):
+        from tasaf_payment.tips.inbound import apply_results
+        job, request = self.tips_lookup(3)
+        with self.captureOnCommitCallbacks(execute=False):
+            counts = apply_results(['SOMEONE_ELSE'], self.tips_results(2, name='PETER MWITA'), {})
+            again = apply_results(['TASAF_BIGCHECK'], self.tips_results(2), {})
+        self.assertEqual(counts, {'applied': 2, 'duplicate': 0, 'unmatched': 0})
+        self.assertEqual(again, {'applied': 0, 'duplicate': 2, 'unmatched': 0})
+        self.assertEqual(job.rows.filter(result=AccountCheckResult.NAME_MISMATCH).count(), 2)
+        self.assertEqual(job.rows.filter(result=AccountCheckResult.WAITING).count(), 1)

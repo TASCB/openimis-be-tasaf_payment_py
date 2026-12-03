@@ -12,13 +12,15 @@ logger = logging.getLogger(__name__)
 
 WAITING = ('SENT', 'ACCEPTED')
 MATCHABLE = WAITING + ('ANSWERED',)
+ITEM_ANSWER_FIELDS = ['full_name', 'lookup_id', 'error_code', 'error_description', 'answered_at', 'status',
+                      'decision']
 
 
 def _key(kind, identifier, fsp):
     return tips_message.normalise_identifier(kind or 'BANK', identifier), str(fsp or '')
 
 
-def _apply_item(item, result, ref):
+def _apply_item(item, result, ref, checks):
     from tasaf_payment.models import GepgItemStatus, VerificationStatus
     from tasaf_payment.services import MuseVerificationInboundService, inbound_audit_user
 
@@ -29,8 +31,7 @@ def _apply_item(item, result, ref):
     item.status = GepgItemStatus.ANSWERED
     account = item.payment_account
     if account is None:
-        from tasaf_payment.account_check import apply_tips_answer
-        apply_tips_answer(item, result)
+        checks.append((item, result))
         return
     open_statuses = (VerificationStatus.PENDING_MUSE, VerificationStatus.PENDING)
     if account is None or account.verification_status not in open_statuses:
@@ -66,15 +67,19 @@ def apply_results(msg_ids, results, raw):
     with transaction.atomic():
         ours = [m for m in msg_ids or [] if m]
         requests = TipsLookupRequest.objects.select_for_update().filter(msg_id__in=ours) if ours else None
-        if not requests or not requests.exists():
+        named = bool(requests) and requests.exists()
+        if not named:
             requests = TipsLookupRequest.objects.select_for_update().filter(status__in=MATCHABLE)
         msg_id_of = dict(requests.values_list('id', 'msg_id'))
-        request_ids = list(msg_id_of)
+        # read a named lookup whole: identifier IN (27k values) is ~35x slower
+        found = TipsLookupItem.objects.filter(request_id__in=list(msg_id_of))
+        if not named:
+            found = found.filter(identifier__in=identifiers)
         items = {}
-        for item in (TipsLookupItem.objects.filter(request_id__in=request_ids, identifier__in=identifiers)
-                     .select_related('payment_account').order_by('-request__created_at', 'id')):
-            items.setdefault(_key(item.identifier_type, item.identifier, item.fsp_code), []).append(item)
-        touched = set()
+        for item in found.select_related('payment_account').order_by('-request__created_at', 'id'):
+            if item.identifier in identifiers:
+                items.setdefault(_key(item.identifier_type, item.identifier, item.fsp_code), []).append(item)
+        touched, checks = set(), []
         for result in results:
             key = _key(result['identifier_type'], result['identifier'], result['fsp_code'])
             candidates = items.get(key) or []
@@ -85,10 +90,15 @@ def apply_results(msg_ids, results, raw):
                 counts['duplicate' if candidates else 'unmatched'] += 1
                 continue
             item = waiting[0]
-            _apply_item(item, result, msg_id_of[item.request_id])
-            item.save()
+            _apply_item(item, result, msg_id_of[item.request_id], checks)
+            if item.payment_account_id is not None:
+                item.save()
             touched.add(item.request_id)
             counts['applied'] += 1
+        if checks:
+            from tasaf_payment.account_check import apply_tips_answers, bulk_set
+            apply_tips_answers(checks)
+            bulk_set([c[0] for c in checks], ITEM_ANSWER_FIELDS)
         now = datetime.now(tz=timezone.utc)
         jobs = set()
         for request in TipsLookupRequest.objects.filter(id__in=touched):
