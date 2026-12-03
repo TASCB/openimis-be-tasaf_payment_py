@@ -68,10 +68,11 @@ def apply_results(msg_ids, results, raw):
         requests = TipsLookupRequest.objects.select_for_update().filter(msg_id__in=ours) if ours else None
         if not requests or not requests.exists():
             requests = TipsLookupRequest.objects.select_for_update().filter(status__in=MATCHABLE)
-        request_ids = list(requests.values_list('id', flat=True))
+        msg_id_of = dict(requests.values_list('id', 'msg_id'))
+        request_ids = list(msg_id_of)
         items = {}
         for item in (TipsLookupItem.objects.filter(request_id__in=request_ids, identifier__in=identifiers)
-                     .select_related('payment_account', 'request').order_by('-request__created_at', 'id')):
+                     .select_related('payment_account').order_by('-request__created_at', 'id')):
             items.setdefault(_key(item.identifier_type, item.identifier, item.fsp_code), []).append(item)
         touched = set()
         for result in results:
@@ -84,7 +85,7 @@ def apply_results(msg_ids, results, raw):
                 counts['duplicate' if candidates else 'unmatched'] += 1
                 continue
             item = waiting[0]
-            _apply_item(item, result, item.request.msg_id)
+            _apply_item(item, result, msg_id_of[item.request_id])
             item.save()
             touched.add(item.request_id)
             counts['applied'] += 1

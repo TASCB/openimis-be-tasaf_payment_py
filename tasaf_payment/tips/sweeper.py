@@ -20,7 +20,8 @@ def release_request(request, reason, user):
     from tasaf_payment.tips.sender import release_items
 
     with transaction.atomic():
-        pending = list(request.items.filter(status=GepgItemStatus.PENDING).select_related('request'))
+        # no select_related('request'): each row would decode its own copy of request_body
+        pending = list(request.items.filter(status=GepgItemStatus.PENDING))
         release_items(pending, reason, user)
         request.items.filter(id__in=[i.id for i in pending]).update(status=GepgItemStatus.EXPIRED)
         request.status = TipsRequestStatus.EXPIRED

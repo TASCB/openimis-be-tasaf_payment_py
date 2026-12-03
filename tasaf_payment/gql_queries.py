@@ -158,10 +158,15 @@ class PaymentAccountGQLType(DjangoObjectType):
 ITEM_STATES = {'PENDING': 'WAITING', 'ANSWERED': 'ANSWERED', 'RELEASED': 'NOT_SENT', 'EXPIRED': 'NO_ANSWER'}
 
 
+# megabytes on a big request; never read per item
+REQUEST_BODIES = ('request__request_body', 'request__ack_body', 'request__response_body')
+
+
 def _request_items(account, attr, related):
     items = getattr(account, attr, None)
     if items is None:
-        items = list(getattr(account, related).select_related('request').order_by('-request__created_at')[:1])
+        items = list(getattr(account, related).select_related('request')
+                     .defer(*REQUEST_BODIES).order_by('-request__created_at')[:1])
     return items[:1]
 
 
@@ -199,8 +204,10 @@ def with_list_columns(queryset):
                .exclude(failure_reason__isnull=True).exclude(failure_reason='')
                .order_by('-date_created').values('failure_reason')[:1])
     attempts = MuseVerificationRecord.objects.filter(is_deleted=False).order_by('-received_at')
-    gepg_items = GepgVerificationItem.objects.select_related('request').order_by('-request__created_at')
-    tips_items = TipsLookupItem.objects.select_related('request').order_by('-request__created_at')
+    gepg_items = (GepgVerificationItem.objects.select_related('request').defer(*REQUEST_BODIES)
+                  .order_by('-request__created_at'))
+    tips_items = (TipsLookupItem.objects.select_related('request').defer(*REQUEST_BODIES)
+                  .order_by('-request__created_at'))
     return (queryset
             .select_related('group_beneficiary__group')
             .annotate(

@@ -38,7 +38,8 @@ def release_request(request, reason, user):
     from tasaf_payment.models import GepgItemStatus, GepgRequestStatus
 
     with transaction.atomic():
-        pending = list(request.items.filter(status=GepgItemStatus.PENDING).select_related('request'))
+        # no select_related('request'): each row would decode its own copy of request_body
+        pending = list(request.items.filter(status=GepgItemStatus.PENDING))
         release_items(pending, reason, user)
         request.items.filter(status=GepgItemStatus.RELEASED, id__in=[i.id for i in pending]) \
             .update(status=GepgItemStatus.EXPIRED)
