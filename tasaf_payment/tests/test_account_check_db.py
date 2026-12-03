@@ -166,6 +166,38 @@ class AccountCheckDbTest(TestCase):
             account_check.queue_send(self.user, job.uuid)
             send.assert_called_once_with(self.user, job.uuid)
 
+    def test_a_finished_check_is_sent_again_as_a_new_check(self):
+        from tasaf_payment.gepg.sweeper import release_request
+        job = self.job()
+        request = self.send(job)
+        with self.assertRaises(account_check.AccountCheckError):
+            account_check.copy_job(self.user, job.uuid)
+        with self.captureOnCommitCallbacks(execute=False):
+            release_request(request, 'No GePG answer within 24 hours', self.user)
+        with mock.patch('tasaf_payment.gepg.sender.blocked', return_value=None), \
+                mock.patch('tasaf_payment.tasks.send_account_check_task.delay') as delay:
+            account_check.queue_resend(self.user, job.uuid)
+        again = account_check.AccountCheckJob.objects.exclude(id=job.id).get(file_name='test.csv')
+        delay.assert_called_once_with(str(again.uuid), self.user.id)
+        self.assertEqual((again.row_count, again.valid_count, again.status), (5, 2, AccountCheckStatus.VALIDATED))
+        self.assertEqual(list(again.rows.values_list('row_number', 'result')),
+                         [(2, 'WAITING'), (3, 'WAITING'), (4, 'INVALID'), (5, 'INVALID'), (6, 'INVALID')])
+        job.refresh_from_db()
+        self.assertEqual(job.status, AccountCheckStatus.DONE)
+
+    def test_sending_again_reads_only_the_uploaded_columns(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        job = self.job()
+        account_check.AccountCheckJob.objects.filter(id=job.id).update(status=AccountCheckStatus.DONE)
+        with CaptureQueriesContext(connection) as queries:
+            account_check.copy_job(self.user, job.uuid)
+        reads = [q['sql'] for q in queries.captured_queries if 'FROM "tasaf_AccountCheckRow"' in q['sql']]
+        self.assertEqual(len(reads), 1)
+        self.assertNotIn('GepgVerification', reads[0])
+        self.assertNotIn('TipsLookup', reads[0])
+        self.assertNotIn('"provider_name"', reads[0])
+
     def test_old_checks_are_pruned(self):
         from datetime import datetime, timedelta, timezone
         from tasaf_payment.models import AccountCheckJob, AccountCheckRow

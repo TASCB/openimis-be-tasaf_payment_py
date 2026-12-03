@@ -1077,6 +1077,17 @@ class SendUnappliedWithdrawalsMutation(OpenIMISMutation):
             return _error(exc)
 
 
+def _send_account_check(queue, user, job_uuid):
+    try:
+        _require_perms(user, TasafPaymentConfig.gql_account_check_perms)
+        result = queue(user, job_uuid)
+        if result and result['refused'] and result['refused'] == result['requests']:
+            return [{'message': result['error'] or 'GePG did not accept the request'}]
+        return None
+    except Exception as exc:
+        return _error(exc)
+
+
 class SendAccountCheckMutation(OpenIMISMutation):
     _mutation_module = TasafPaymentConfig.name
     _mutation_class = "SendAccountCheckMutation"
@@ -1087,11 +1098,17 @@ class SendAccountCheckMutation(OpenIMISMutation):
     @classmethod
     def async_mutate(cls, user, **data):
         from tasaf_payment.account_check import queue_send
-        try:
-            _require_perms(user, TasafPaymentConfig.gql_account_check_perms)
-            result = queue_send(user, data['job_uuid'])
-            if result and result['refused'] and result['refused'] == result['requests']:
-                return [{'message': result['error'] or 'GePG did not accept the request'}]
-            return None
-        except Exception as exc:
-            return _error(exc)
+        return _send_account_check(queue_send, user, data['job_uuid'])
+
+
+class ResendAccountCheckMutation(OpenIMISMutation):
+    _mutation_module = TasafPaymentConfig.name
+    _mutation_class = "ResendAccountCheckMutation"
+
+    class Input(OpenIMISMutation.Input):
+        job_uuid = graphene.UUID(required=True)
+
+    @classmethod
+    def async_mutate(cls, user, **data):
+        from tasaf_payment.account_check import queue_resend
+        return _send_account_check(queue_resend, user, data['job_uuid'])

@@ -5,20 +5,23 @@ def _iso(value):
     return value.isoformat() if value else None
 
 
-def request_rows(status=None, limit=50, fsp=None):
+def request_rows(status=None, offset=0, limit=50, fsp=None):
     from tasaf_payment.models import GepgItemStatus, GepgVerificationRequest
-    qs = GepgVerificationRequest.objects.annotate(
+    qs = GepgVerificationRequest.objects.all()
+    if status:
+        qs = qs.filter(status=status)
+    if fsp:
+        qs = qs.filter(fsp_code=fsp)
+    total = qs.count()
+    qs = qs.annotate(
         answered=Count('items', filter=Q(items__status=GepgItemStatus.ANSWERED)),
         verified=Count('items', filter=Q(items__decision='VERIFIED')),
         failed=Count('items', filter=Q(items__decision='FAILED')),
         manual=Count('items', filter=Q(items__decision='MANUAL')),
         unchecked=Count('items', filter=Q(items__decision='UNCHECKED')),
     )
-    if status:
-        qs = qs.filter(status=status)
-    if fsp:
-        qs = qs.filter(fsp_code=fsp)
-    return [{
+    offset, limit = max(0, int(offset or 0)), max(1, min(int(limit or 50), 500))
+    rows = [{
         'acc_verif_id': r.acc_verif_id, 'fsp_code': r.fsp_code, 'bic': r.bic, 'status': r.status,
         'status_code': r.status_code, 'status_desc': r.status_desc, 'item_count': r.item_count,
         'answered': r.answered, 'verified': r.verified, 'failed': r.failed, 'manual': r.manual,
@@ -26,7 +29,8 @@ def request_rows(status=None, limit=50, fsp=None):
         'attempts': r.attempts, 'requested_by': r.requested_by, 'after_change': r.after_change,
         'esb_request_id': r.esb_request_id,
         'created_at': _iso(r.created_at), 'sent_at': _iso(r.sent_at), 'answered_at': _iso(r.answered_at),
-    } for r in qs.order_by('-created_at')[:min(int(limit), 500)]]
+    } for r in qs.order_by('-created_at', '-id')[offset:offset + limit]]
+    return {'total': total, 'offset': offset, 'rows': rows}
 
 
 ITEM_FIELDS = ('item_id', 'acc_num', 'expected_name', 'acc_name', 'status', 'acc_sts_code', 'acc_sts_desc',

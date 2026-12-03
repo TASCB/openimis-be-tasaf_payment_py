@@ -226,7 +226,17 @@ class GepgVerificationDbTest(TestCase):
         request.refresh_from_db()
         self.assertEqual(request.status_desc, 'Answered: 2 not checked')
         from tasaf_payment.gepg.history import request_rows
-        self.assertEqual(request_rows()[0]['unchecked'], 2)
+        self.assertEqual(request_rows()['rows'][0]['unchecked'], 2)
+
+    def test_request_list_is_paged_and_counts_the_filtered_total(self):
+        from tasaf_payment.gepg.history import request_rows
+        for n in range(5):
+            GepgVerificationRequest.objects.create(acc_verif_id=f'PAGE{n}', fsp_code='GEPGTEST',
+                                                   status=GepgRequestStatus.EXPIRED if n % 2 else GepgRequestStatus.SENT)
+        page = request_rows(offset=2, limit=2)
+        self.assertEqual((page['total'], page['offset']), (5, 2))
+        self.assertEqual([r['acc_verif_id'] for r in page['rows']], ['PAGE2', 'PAGE1'])
+        self.assertEqual(request_rows(status=GepgRequestStatus.EXPIRED, limit=1)['total'], 2)
 
     def test_a_dormant_or_missing_account_fails(self):
         self.dispatch(ack())

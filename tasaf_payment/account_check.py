@@ -156,8 +156,6 @@ def _store_rows(rows):
 
 
 def create_job(user, file_name, content):
-    from tasaf_payment import prefixes
-
     records = []
     for number, record in enumerate(_records(content), start=2):
         records.append({**record, 'row_number': number})
@@ -165,6 +163,11 @@ def create_job(user, file_name, content):
             raise AccountCheckError(f'The file has more than {max_rows():,} rows; split it')
     if not records:
         raise AccountCheckError('The file has no rows')
+    return _create(user, file_name, records)
+
+
+def _create(user, file_name, records):
+    from tasaf_payment import prefixes
 
     cache, seen, table = {}, {}, prefixes.table()
     lookups = (channel(), *_channel_lookups())
@@ -189,6 +192,32 @@ def create_job(user, file_name, content):
     return job
 
 
+RESENDABLE = (AccountCheckStatus.DONE, AccountCheckStatus.CANCELLED)
+
+
+def copy_job(user, job_uuid):
+    """A new check from the rows of a finished one, validated again with today's settings."""
+    job = AccountCheckJob.objects.filter(uuid=job_uuid).first()
+    if not job:
+        raise AccountCheckError('No such account check')
+    if job.status not in RESENDABLE:
+        raise AccountCheckError(f'This check is {job.status}; wait for its answers or release its request first')
+    # Plain values in chunks: never the linked GePG/TIPS items or their message bodies.
+    records = [dict(zip(('row_number', 'hhid', 'name', 'account_number', 'fsp'), values)) for values in
+               job.rows.order_by('row_number').values_list('row_number', 'hhid', 'name', 'account_number', 'fsp')
+               .iterator(chunk_size=5000)]
+    if not records:
+        raise AccountCheckError('The check has no rows')
+    return _create(user, job.file_name, records)
+
+
+def queue_resend(user, job_uuid):
+    problem = _blocked(channel())
+    if problem:
+        raise AccountCheckError(problem)
+    return queue_send(user, copy_job(user, job_uuid).uuid)
+
+
 def summary(job, problems=200):
     from django.db.models import Count
     by_fsp = list(job.rows.exclude(result=AccountCheckResult.INVALID)
@@ -198,6 +227,7 @@ def summary(job, problems=200):
                    .values('row_number', 'hhid', 'name', 'account_number', 'fsp', 'problem')[:problems])
     return {'uuid': str(job.uuid), 'file_name': job.file_name, 'status': job.status,
             'channel': job.channel or channel(),
+            'route': channel(),
             'row_count': job.row_count, 'valid_count': job.valid_count,
             'by_fsp': by_fsp, 'by_result': by_result, 'problems': invalid}
 
