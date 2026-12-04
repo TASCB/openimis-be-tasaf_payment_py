@@ -331,14 +331,14 @@ class UnappliedRepaymentDbTest(TestCase):
         with self.assertRaises(UnappliedDecisionError):
             self.decide(item, 'REPAY')
 
-    def test_withdraw_keeps_the_benefit_and_restarts_the_account(self):
-        from tasaf_payment.models import PreAuditStatus
+    def test_withdraw_keeps_the_benefit_and_restarts_verification_only(self):
         from tasaf_payment.returned import UNAPPLIED_WITHDRAWN, resolution_of, resolution_q
+        pre_audit = PaylistItem.objects.get(id=self.bad.id).payment_account.pre_audit_status
         item = self.decide(self.unapply(self.bad), 'WITHDRAW')
         self.assertEqual(resolution_of(item), UNAPPLIED_WITHDRAWN)
         self.assertTrue(PaylistItem.objects.filter(resolution_q(UNAPPLIED_WITHDRAWN), id=item.id).exists())
         self.assertEqual(item.payment_account.verification_status, VerificationStatus.PENDING)
-        self.assertEqual(item.payment_account.pre_audit_status, PreAuditStatus.PENDING)
+        self.assertEqual(item.payment_account.pre_audit_status, pre_audit)
         self.assertTrue(self.released(item))
 
     def test_a_decision_is_taken_once(self):

@@ -1,6 +1,7 @@
 import logging
 from datetime import datetime, timezone
 
+from django.db import transaction
 from django.db.models import Count
 
 from tasaf_payment.models import (
@@ -109,6 +110,13 @@ def apply_provider_change(account, user):
         item.save(user=user)
         changed.append(item)
         logger.info("Unapplied payment %s withdrawn: provider changed to %s", item.uuid, provider_code(account))
+    if changed:
+        from tasaf_payment.carryover import suspend_if_withdrawn_twice
+
+        def suspend():
+            for item in changed:
+                suspend_if_withdrawn_twice(item, user)
+        transaction.on_commit(suspend)
     return changed
 
 

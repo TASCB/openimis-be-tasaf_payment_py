@@ -6,7 +6,7 @@ from django.db.models import Count, Exists, OuterRef, Q, Sum, Value
 
 from tasaf_payment.models import (
     UNAPPLIED_ACTION_KEY, PaylistItem, PaylistItemStatus, PreAuditStatus, UnappliedAction, VerificationStatus,
-    awaiting_action, returned_for_repayment,
+    awaiting_action, returned_for_repayment, returned_unapplied,
 )
 
 logger = logging.getLogger(__name__)
@@ -140,6 +140,15 @@ def account_cleared(account):
             and account.pre_audit_status == PreAuditStatus.PASSED)
 
 
+def in_unapplied_flow(account):
+    """The account has an unapplied payment not yet paid again: a fix to it is verified, not pre-audited."""
+    if account is None or account.pk is None:
+        return False
+    return PaylistItem.objects.filter(
+        returned_unapplied(), ~paid_elsewhere_q(), payment_account_id=account.pk, is_deleted=False,
+    ).exists()
+
+
 def times_returned(item):
     if not item.benefit_consumption_id:
         return 1
@@ -201,12 +210,14 @@ def decide_unapplied(user, item_uuid, action, note=None, batch=None):
             flag_returned_account(item, reason, 'UNAPPLIED', item.paylist, user)
         elif action == UnappliedAction.WITHDRAW and account is not None:
             account.verification_status = VerificationStatus.PENDING
-            account.pre_audit_status = PreAuditStatus.PENDING
             account.json_ext = {**(account.json_ext or {}), 'muse_unapplied': {
                 'reason': reason, 'class': 'UNAPPLIED_WITHDRAWN', 'batch': item.paylist.muse_batch_reference,
                 'msg_id': item.paylist.muse_msg_id}}
             account.save(user=user)
     logger.info("Unapplied payment %s: %s by %s", item_uuid, action, user.username)
+    if action == UnappliedAction.WITHDRAW:
+        from tasaf_payment.carryover import suspend_if_withdrawn_twice
+        suspend_if_withdrawn_twice(item, user)
     return item
 
 

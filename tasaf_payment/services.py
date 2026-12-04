@@ -1138,11 +1138,13 @@ def exclusion_reasons(individual_ids, fsp_type):
 
 def benefits_on_a_paylist():
     """Benefit ids already on a live paylist. A benefit is paid from one paylist only; a batch
-    rejected at approval releases its benefits, and so does a payee returned unpaid."""
+    rejected at approval releases its benefits, and so does a payee returned unpaid unless it was carried
+    into the next window."""
+    from tasaf_payment.carryover import carried_q
     return PaylistItem.objects.filter(
         is_deleted=False, paylist__is_deleted=False, benefit_consumption__isnull=False,
     ).exclude(paylist__status=PaylistStatus.REJECTED_AT_APPROVAL).exclude(
-        returned_for_repayment()).values('benefit_consumption_id')
+        returned_for_repayment() & ~carried_q()).values('benefit_consumption_id')
 
 
 def not_on_a_paylist(benefits):
@@ -1150,12 +1152,13 @@ def not_on_a_paylist(benefits):
 
 
 def withdrawn_awaiting_payment(payroll_id):
+    from tasaf_payment.carryover import carried_q
     from tasaf_payment.withdrawn_hold import LAPSED_KEY
     paid = PaylistItem.objects.filter(is_deleted=False, paylist__is_deleted=False, status=PaylistItemStatus.PROCESSED,
                                       benefit_consumption_id=OuterRef('benefit_consumption_id'))
     return PaylistItem.objects.filter(
         held_for_payment(), ~Exists(paid), is_deleted=False, paylist__is_deleted=False, paylist__payroll_id=payroll_id,
-    ).exclude(json_ext__has_key=LAPSED_KEY)
+    ).exclude(json_ext__has_key=LAPSED_KEY).exclude(carried_q())
 
 
 LOCKED_PAYMENT_FIELDS = ('account_number', 'fsp_name', 'fsp_type', 'account_name')

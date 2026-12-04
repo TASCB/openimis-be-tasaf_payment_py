@@ -73,7 +73,7 @@ def assess(breakdown, amount, params):
     if amount is None:
         return {'status': DATA_ERROR, 'reason': 'NO_AMOUNT'}
     exp = expected(breakdown, params)
-    paid = as_decimal(amount)
+    paid = as_decimal(amount) - as_decimal(breakdown.get('uncollected_amount'))
     variance = paid - exp['total']
     if abs(variance) <= TOLERANCE:
         status = MATCH
