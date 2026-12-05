@@ -26,6 +26,7 @@ from tasaf_payment.gql_mutations import (
     CreateUnappliedResendsMutation,
     SendAccountCheckMutation,
     ResendAccountCheckMutation,
+    CheckAllAccountsMutation,
     SendUnappliedWithdrawalsMutation,
     SaveGepgSettingsMutation,
     ResendGepgVerificationMutation,
@@ -272,6 +273,8 @@ class Query(graphene.ObjectType):
 
     account_check_job = OrderedDjangoFilterConnectionField(
         AccountCheckJobGQLType, orderBy=graphene.List(of_type=graphene.String))
+    account_check_all_preview = graphene.Field(
+        graphene.JSONString, description="What Check all accounts would send: {allowed, count, channel, problems}.")
     account_check_summary = graphene.Field(graphene.JSONString, uuid=graphene.UUID(required=True),
                                            description="One bulk account check: rows per FSP and invalid rows.")
     account_check_export = graphene.String(uuid=graphene.UUID(required=True),
@@ -1011,18 +1014,28 @@ class Query(graphene.ObjectType):
 
     def resolve_account_check_job(self, info, **kwargs):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_account_check_perms)
-        return gql_optimizer.query(AccountCheckJob.objects.all(), info)
+        from tasaf_payment.account_check import visible_jobs
+        return gql_optimizer.query(visible_jobs(AccountCheckJob.objects.all(), info.context.user), info)
+
+    def resolve_account_check_all_preview(self, info):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_account_check_perms)
+        from tasaf_payment.account_check import channel, count_all_accounts, sees_every_account
+        if not sees_every_account(info.context.user):
+            return {'allowed': False}
+        from tasaf_payment.account_check import CHANNELS, _blocked
+        return {'allowed': True, 'count': count_all_accounts(), 'channel': channel(),
+                'problems': {c: _blocked(c) or '' for c in CHANNELS}}
 
     def resolve_account_check_summary(self, info, uuid):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_account_check_perms)
-        from tasaf_payment.account_check import summary
-        job = AccountCheckJob.objects.filter(uuid=uuid).first()
+        from tasaf_payment.account_check import summary, visible_jobs
+        job = visible_jobs(AccountCheckJob.objects.filter(uuid=uuid), info.context.user).first()
         return summary(job) if job else None
 
     def resolve_account_check_export(self, info, uuid):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_account_check_perms)
-        from tasaf_payment.account_check import export
-        job = AccountCheckJob.objects.filter(uuid=uuid).first()
+        from tasaf_payment.account_check import export, visible_jobs
+        job = visible_jobs(AccountCheckJob.objects.filter(uuid=uuid), info.context.user).first()
         return export(info.context.user, job) if job else None
 
     def resolve_unapplied_withdrawals_pending(self, info, **kwargs):
@@ -1162,6 +1175,7 @@ class Mutation(graphene.ObjectType):
     create_unapplied_resends = CreateUnappliedResendsMutation.Field()
     send_account_check = SendAccountCheckMutation.Field()
     resend_account_check = ResendAccountCheckMutation.Field()
+    check_all_accounts = CheckAllAccountsMutation.Field()
     send_unapplied_withdrawals = SendUnappliedWithdrawalsMutation.Field()
     save_gepg_settings = SaveGepgSettingsMutation.Field()
     resend_gepg_verification = ResendGepgVerificationMutation.Field()

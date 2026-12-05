@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from django.db import transaction
 
 from tasaf_payment.models import (
-    AccountCheckJob, AccountCheckResult, AccountCheckRow, AccountCheckStatus,
+    AccountCheckJob, AccountCheckResult, AccountCheckRow, AccountCheckSource, AccountCheckStatus,
 )
 
 logger = logging.getLogger(__name__)
@@ -37,6 +37,9 @@ RESULT_LABELS = {
 
 class AccountCheckError(Exception):
     pass
+
+
+CHANNELS = ('GEPG', 'TIPS')
 
 
 def channel():
@@ -215,6 +218,11 @@ def queue_resend(user, job_uuid):
     problem = _blocked(channel())
     if problem:
         raise AccountCheckError(problem)
+    job = AccountCheckJob.objects.filter(uuid=job_uuid).first()
+    if job and job.source == AccountCheckSource.ALL_ACCOUNTS:
+        if job.status not in RESENDABLE:
+            raise AccountCheckError(f'This check is {job.status}; wait for its answers or release its request first')
+        return queue_check_all(user, job.channel)
     return queue_send(user, copy_job(user, job_uuid).uuid)
 
 
@@ -328,7 +336,7 @@ def _tips_requests(job, rows):
     from tasaf_payment.models import TipsLookupItem, TipsLookupRequest
     from tasaf_payment.tips import message as tips_message
     from tasaf_payment.tips import setup as tips_setup
-    from tasaf_payment.tips.sender import _config, identifier_of
+    from tasaf_payment.tips.sender import _config, create_lookup, identifier_of
 
     size = max(1, int(_config('tips_bulk_max_rows', 1000)))
     single_ok = bool(tips_setup.api_code(tips_message.SINGLE))
@@ -336,8 +344,7 @@ def _tips_requests(job, rows):
     requests = []
     with transaction.atomic():
         for code, part in _groups(rows, size, lambda r: r.fsp_code):
-            request = TipsLookupRequest.objects.create(
-                msg_id=tips_message.new_msg_id(),
+            request = create_lookup(
                 kind=tips_message.SINGLE if len(part) == 1 and single_ok else tips_message.BULK,
                 fsp_code=code, tips_code=tips_codes[code], item_count=len(part),
                 requested_by=job.created_by, check_job=job)
@@ -378,6 +385,215 @@ def send(user, job_uuid):
     complete(job.id)
     return {'requests': len(requests), 'refused': len(refused), 'error': '; '.join(refused[:3]) or None,
             'channel': channel_name}
+
+
+# ── Check of every account (no CSV) ─────────────────────────────────────────
+
+ALL_ACCOUNTS_LABEL = 'All payment accounts'
+CHUNK = 2000
+STALE_BUILD_HOURS = 6
+
+
+def all_accounts():
+    from django.db.models import OuterRef, Subquery
+    from django.db.models.fields.json import KeyTextTransform
+    from individual.models import GroupIndividual
+    from tasaf_payment.models import PaymentAccount
+
+    primary = GroupIndividual.objects.filter(
+        group_id=OuterRef('group_beneficiary__group_id'), is_deleted=False, recipient_type='PRIMARY',
+    ).order_by('date_created')
+    return (PaymentAccount.objects.filter(is_deleted=False)
+            .annotate(first=Subquery(primary.values('individual__first_name')[:1]),
+                      last=Subquery(primary.values('individual__last_name')[:1]),
+                      recorded=KeyTextTransform('primary_recipient', 'group_beneficiary__group__json_ext'))
+            .order_by('id')
+            .values_list('group_beneficiary__group__code', 'first', 'last', 'recorded',
+                         'account_number', 'fsp_name'))
+
+
+def count_all_accounts():
+    from tasaf_payment.models import PaymentAccount
+    return PaymentAccount.objects.filter(is_deleted=False).count()
+
+
+def queue_check_all(user, channel_name=None):
+    from django.db import IntegrityError
+    from tasaf_payment.tasks import check_all_accounts_task
+
+    if not sees_every_account(user):
+        raise AccountCheckError('Only a user who sees every district can check all accounts')
+    channel_name = (channel_name or channel()).upper()
+    if channel_name not in CHANNELS:
+        raise AccountCheckError(f'Unknown channel {channel_name}: choose GePG or TIPS')
+    problem = _blocked(channel_name)
+    if problem:
+        raise AccountCheckError(problem)
+    release_stalled()
+    try:
+        with transaction.atomic():
+            job = AccountCheckJob.objects.create(
+                source=AccountCheckSource.ALL_ACCOUNTS, status=AccountCheckStatus.BUILDING, channel=channel_name,
+                file_name=ALL_ACCOUNTS_LABEL, created_by=getattr(user, 'username', '') or '',
+                created_by_user_id=str(getattr(user, 'id', '') or ''))
+    except IntegrityError:
+        raise AccountCheckError('A check of all accounts is already running; wait for its answers')
+    try:
+        check_all_accounts_task.delay(str(job.uuid), user.id)
+        return None
+    except Exception:  # noqa: BLE001 — no broker: run inline
+        logger.warning("Account check %s: enqueue failed, running inline", job.uuid, exc_info=True)
+    return check_all(user, job.uuid)
+
+
+def sees_every_account(user):
+    from payroll.scope import sees_all_locations
+    return bool(user) and not getattr(user, 'is_anonymous', True) and sees_all_locations(user)
+
+
+def visible_jobs(queryset, user):
+    if sees_every_account(user):
+        return queryset
+    return queryset.exclude(source=AccountCheckSource.ALL_ACCOUNTS)
+
+
+def _release_unsent(job, reason):
+    return job.rows.filter(result=AccountCheckResult.WAITING, gepg_item__isnull=True,
+                           tips_item__isnull=True).update(
+        result=AccountCheckResult.NO_ANSWER, reason=reason[:255], answered_at=datetime.now(tz=timezone.utc))
+
+
+def release_stalled(hours=STALE_BUILD_HOURS):
+    from datetime import timedelta
+    cutoff = datetime.now(tz=timezone.utc) - timedelta(hours=hours)
+    jobs = AccountCheckJob.objects.filter(source=AccountCheckSource.ALL_ACCOUNTS)
+    stalled = 0
+    for job in jobs.filter(status=AccountCheckStatus.BUILDING, created_at__lt=cutoff):
+        job.rows.all().delete()
+        AccountCheckJob.objects.filter(id=job.id).update(status=AccountCheckStatus.CANCELLED)
+        logger.warning("Account check %s: build never finished, cancelled", job.uuid)
+        stalled += 1
+    for job in jobs.filter(status=AccountCheckStatus.SENT, sent_at__lt=cutoff):
+        released = _release_unsent(job, 'Not sent: sending stopped part-way')
+        if released:
+            logger.warning("Account check %s: %d row(s) never sent, marked no answer", job.uuid, released)
+            complete(job.id)
+            stalled += 1
+    return stalled
+
+
+def _build_all(job):
+    from tasaf_payment import prefixes
+
+    cache, seen, table = {}, {}, prefixes.table()
+    lookups = (job.channel or channel(), *_channel_lookups())
+    total = valid = 0
+    chunk = []
+
+    def flush():
+        _store_rows(chunk)
+        chunk.clear()
+
+    for number, (hhid, first, last, recorded, account, fsp) in enumerate(
+            all_accounts().iterator(chunk_size=CHUNK), start=1):
+        name = f"{first or ''} {last or ''}".strip() or (recorded or '').strip()
+        record = {'row_number': number, 'hhid': hhid or '', 'name': name, 'account_number': account or '',
+                  'fsp': fsp or ''}
+        provider = _provider(record['fsp'], cache) if record['fsp'] else ('', '', '', False)
+        problem = _problem(record, provider, seen, table, lookups)
+        chunk.append(AccountCheckRow(
+            job=job, row_number=number, hhid=record['hhid'][:100], name=record['name'][:255],
+            account_number=record['account_number'][:50], fsp=record['fsp'][:100], fsp_code=provider[0],
+            fsp_type=provider[2], problem=problem,
+            result=AccountCheckResult.INVALID if problem else AccountCheckResult.WAITING))
+        total += 1
+        valid += not problem
+        if len(chunk) >= CHUNK:
+            flush()
+    if chunk:
+        flush()
+    return total, valid
+
+
+def _slices(job, size):
+    waiting = job.rows.filter(result=AccountCheckResult.WAITING)
+    groups = waiting.order_by().values_list('fsp_code', 'fsp_type').distinct()
+    for code, fsp_type in sorted(groups):
+        last = 0
+        while True:
+            part = list(waiting.filter(fsp_code=code, fsp_type=fsp_type, row_number__gt=last)
+                        .order_by('row_number')
+                        .only('id', 'job_id', 'row_number', 'hhid', 'name', 'account_number', 'fsp',
+                              'fsp_code', 'fsp_type')[:size])
+            if not part:
+                break
+            last = part[-1].row_number
+            yield part
+
+
+def check_all(user, job_uuid):
+    with transaction.atomic():
+        job = AccountCheckJob.objects.select_for_update().filter(
+            uuid=job_uuid, source=AccountCheckSource.ALL_ACCOUNTS).first()
+        if not job or job.status != AccountCheckStatus.BUILDING:
+            return None
+        if not job.channel:
+            job.channel = channel()
+            job.save(update_fields=['channel'])
+    channel_name = job.channel
+    try:
+        total, valid = _build_all(job)
+    except Exception as exc:  # noqa: BLE001 — the job must end, and the user hear of it
+        from tasaf_payment.events import emit_account_check_done
+        logger.exception("Account check %s: building the rows failed", job.uuid)
+        job.rows.all().delete()
+        AccountCheckJob.objects.filter(id=job.id).update(status=AccountCheckStatus.CANCELLED)
+        job.refresh_from_db()
+        emit_account_check_done(job)
+        return {'requests': 0, 'refused': 0, 'error': f'Could not prepare the check: {exc}', 'channel': channel_name}
+    job.row_count, job.valid_count = total, valid
+    if not valid:
+        from tasaf_payment.events import emit_account_check_done
+        job.status = AccountCheckStatus.DONE
+        job.finished_at = datetime.now(tz=timezone.utc)
+        job.save(update_fields=['row_count', 'valid_count', 'status', 'finished_at'])
+        emit_account_check_done(job)
+        return {'requests': 0, 'refused': 0, 'error': 'No account could be sent; download the results to see why',
+                'channel': channel_name}
+    job.status, job.sent_at = AccountCheckStatus.SENT, datetime.now(tz=timezone.utc)
+    job.save(update_fields=['row_count', 'valid_count', 'status', 'sent_at'])
+    logger.info("Account check %s: %d account(s), %d valid", job.uuid, total, valid)
+
+    if channel_name == 'TIPS':
+        from tasaf_payment.tips.sender import TipsLookupSender, _config
+        sender, make, name = TipsLookupSender(user), _tips_requests, 'msg_id'
+        size = max(1, int(_config('tips_bulk_max_rows', 1000)))
+    else:
+        from tasaf_payment.apps import TasafPaymentConfig
+        from tasaf_payment.gepg.sender import GepgVerificationSender
+        sender, make, name = GepgVerificationSender(user), _gepg_requests, 'acc_verif_id'
+        size = int(getattr(TasafPaymentConfig, 'verification_batch_max_rows', 0) or 0) or 50000
+
+    sent = refused = 0
+    errors = []
+    try:
+        for part in _slices(job, size):
+            for request in make(job, part):
+                try:
+                    error = sender.send(request)
+                except Exception as exc:  # noqa: BLE001 — one bad request must not leave the rest unsent
+                    logger.exception("Account check %s: request %s failed", job.uuid, getattr(request, name))
+                    error = sender.fail(request, f'Could not send: {exc}')
+                sent += 1
+                if error:
+                    refused += 1
+                    errors.append(error)
+    except Exception as exc:  # noqa: BLE001 — rows left without a request would keep the check open forever
+        logger.exception("Account check %s: sending stopped part-way", job.uuid)
+        released = _release_unsent(job, f'Not sent: {exc}')
+        errors.append(f'Sending stopped; {released} account(s) not sent')
+    complete(job.id)
+    return {'requests': sent, 'refused': refused, 'error': '; '.join(errors[:3]) or None, 'channel': channel_name}
 
 
 # ── GePG answers ────────────────────────────────────────────────────────────

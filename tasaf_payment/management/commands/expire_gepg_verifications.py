@@ -39,5 +39,8 @@ class Command(BaseCommand):
             self.stdout.write(f"{row['msg_id']}  {row['fsp_code']:<12} sent {row['sent_at']}  "
                               f"{row['accounts']} account(s)")
         self.stdout.write(f'{len(tips)} TIPS lookup(s) older than {tips_hours} h without an answer')
-        if not options['apply']:
+        if options['apply']:
+            from tasaf_payment.account_check import release_stalled
+            self.stdout.write(f'{release_stalled()} check(s) of all accounts stopped part-way, finished')
+        else:
             self.stdout.write(self.style.WARNING('Dry run: nothing was changed. Add --apply to do it.'))

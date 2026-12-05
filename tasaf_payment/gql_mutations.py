@@ -1141,6 +1141,8 @@ def _send_account_check(queue, user, job_uuid):
     try:
         _require_perms(user, TasafPaymentConfig.gql_account_check_perms)
         result = queue(user, job_uuid)
+        if result and not result['requests'] and result.get('error'):
+            return [{'message': result['error']}]
         if result and result['refused'] and result['refused'] == result['requests']:
             return [{'message': result['error'] or 'GePG did not accept the request'}]
         return None
@@ -1159,6 +1161,19 @@ class SendAccountCheckMutation(OpenIMISMutation):
     def async_mutate(cls, user, **data):
         from tasaf_payment.account_check import queue_send
         return _send_account_check(queue_send, user, data['job_uuid'])
+
+
+class CheckAllAccountsMutation(OpenIMISMutation):
+    _mutation_module = TasafPaymentConfig.name
+    _mutation_class = "CheckAllAccountsMutation"
+
+    class Input(OpenIMISMutation.Input):
+        channel = graphene.String(required=False)
+
+    @classmethod
+    def async_mutate(cls, user, **data):
+        from tasaf_payment.account_check import queue_check_all
+        return _send_account_check(lambda u, _job: queue_check_all(u, data.get('channel')), user, None)
 
 
 class ResendAccountCheckMutation(OpenIMISMutation):

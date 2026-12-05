@@ -643,6 +643,7 @@ class GepgVerificationItem(models.Model):
 
 
 class AccountCheckStatus(models.TextChoices):
+    BUILDING  = 'BUILDING',  _("BUILDING")
     VALIDATED = 'VALIDATED', _("VALIDATED")
     SENT      = 'SENT',      _("SENT")
     DONE      = 'DONE',      _("DONE")
@@ -661,8 +662,14 @@ class AccountCheckResult(models.TextChoices):
     NO_ANSWER      = 'NO_ANSWER',      _("NO_ANSWER")
 
 
+class AccountCheckSource(models.TextChoices):
+    CSV = 'CSV', _("CSV")
+    ALL_ACCOUNTS = 'ALL_ACCOUNTS', _("ALL_ACCOUNTS")
+
+
 class AccountCheckJob(models.Model):
     id = models.BigAutoField(primary_key=True)
+    source = models.CharField(max_length=20, choices=AccountCheckSource.choices, default=AccountCheckSource.CSV)
     uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
     file_name = models.CharField(max_length=255, blank=True, default='')
     status = models.CharField(max_length=20, choices=AccountCheckStatus.choices,
@@ -679,6 +686,12 @@ class AccountCheckJob(models.Model):
     class Meta:
         db_table = 'tasaf_AccountCheckJob'
         ordering = ['-created_at']
+        constraints = [
+            # One check of every account at a time: a second click fails here, not in Python.
+            models.UniqueConstraint(
+                fields=['source'], name='tasaf_one_active_all_accounts_check',
+                condition=models.Q(source='ALL_ACCOUNTS', status__in=['BUILDING', 'VALIDATED', 'SENT'])),
+        ]
 
 
 class AccountCheckRow(models.Model):

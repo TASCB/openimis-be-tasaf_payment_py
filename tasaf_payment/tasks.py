@@ -282,6 +282,16 @@ def send_account_check_task(self, job_uuid, user_id):
     return result
 
 
+@shared_task(bind=True, max_retries=0, name='tasaf_payment.check_all_accounts_task')
+def check_all_accounts_task(self, job_uuid, user_id):
+    from core.models import User
+    from tasaf_payment.account_check import check_all
+
+    result = check_all(User.objects.get(id=user_id), job_uuid)
+    logger.info("check_all_accounts_task: job=%s %s", job_uuid, result)
+    return result
+
+
 # ─── Pre-audit batch ──────────────────────────────────────────────────────────
 
 @shared_task(
