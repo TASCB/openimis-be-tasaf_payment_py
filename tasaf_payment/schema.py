@@ -8,6 +8,9 @@ from core.schema import OrderedDjangoFilterConnectionField
 from core.services import wait_for_mutation
 from core.utils import append_validity_filter
 from tasaf_payment.apps import TasafPaymentConfig
+from tasaf_payment.scope import (
+    HOUSEHOLD_LOCATION, ITEM_HOUSEHOLD_LOCATION, location_q, scope, visible_paylist, visible_paylists,
+)
 from tasaf_payment.gql_mutations import (
     SaveWithdrawalChargeMutation,
     DeleteWithdrawalChargeMutation,
@@ -43,11 +46,15 @@ from tasaf_payment.gql_mutations import (
     RunBatchPreAuditMutation,
     GeneratePaylistMutation,
     ApprovePaylistMutation,
+    CancelDisbursementMutation,
+    RemoveDisbursementPayeesMutation,
+    ResubmitDisbursementMutation,
     SubmitPaylistMutation,
     MoveRejectedToCaseManagementMutation,
 )
 from tasaf_payment.gql_queries import (
     AccountCheckJobGQLType,
+    DisbursementGQLType,
     WithdrawalChargeGQLType,
     FspMappingGQLType,
     FspProviderGQLType,
@@ -166,6 +173,8 @@ def paylist_item_filters(**kwargs):
     filters = []
     if kwargs.get("paylist_uuid"):
         filters.append(Q(paylist__uuid=kwargs["paylist_uuid"]))
+    if kwargs.get("disbursement_id"):
+        filters.append(Q(paylist__disbursement_id=kwargs["disbursement_id"]))
     if kwargs.get("status"):
         filters.append(Q(status=kwargs["status"]))
     if kwargs.get("muse_reference__icontains"):
@@ -268,6 +277,21 @@ class Query(graphene.ObjectType):
     account_check_export = graphene.String(uuid=graphene.UUID(required=True),
                                            description="The check's results as CSV, built now for the caller; "
                                                        "returns the export name for core's fetch_export.")
+
+    disbursement_report = graphene.Field(
+        graphene.JSONString,
+        disbursement_id=graphene.UUID(required=True),
+        description="A disbursement's payees per channel and FSP, in the Reports FSP-summary layout.",
+    )
+    disbursement_export = graphene.String(
+        disbursement_id=graphene.UUID(required=True),
+        description="Every payee of a disbursement as CSV; returns the export name for core's fetch_export.",
+    )
+
+    payrolls_to_generate = graphene.Field(
+        graphene.JSONString,
+        description="Approved payrolls with payees not yet on a paylist (the Generate picker).",
+    )
 
     paylist_generation_preview = graphene.Field(
         graphene.JSONString,
@@ -404,6 +428,11 @@ class Query(graphene.ObjectType):
     fsp_band_set = graphene.List(WithdrawalChargeGQLType, fsp_code=graphene.String(required=True))
 
     # ── Paylists ──────────────────────────────────────────────────────────────
+    disbursement = OrderedDjangoFilterConnectionField(
+        DisbursementGQLType,
+        orderBy=graphene.List(of_type=graphene.String),
+    )
+
     paylist = OrderedDjangoFilterConnectionField(
         PaylistGQLType,
         orderBy=graphene.List(of_type=graphene.String),
@@ -416,6 +445,7 @@ class Query(graphene.ObjectType):
         PaylistItemGQLType,
         orderBy=graphene.List(of_type=graphene.String),
         paylist_uuid=graphene.UUID(),
+        disbursement_id=graphene.UUID(),
         account_number=graphene.String(),
         fsp_name=graphene.String(),
         benefit_code=graphene.String(),
@@ -528,7 +558,8 @@ class Query(graphene.ObjectType):
             from tasaf_payment.services import location_descendants_q
             filters.append(location_descendants_q(kwargs["location_id"]))
 
-        return gql_optimizer.query(PaymentAccount.objects.filter(*filters), info)
+        accounts = scope(PaymentAccount.objects.filter(*filters), info.context.user, HOUSEHOLD_LOCATION)
+        return gql_optimizer.query(accounts, info)
 
     def resolve_muse_verification_record(self, info, **kwargs):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_muse_verification_search_perms)
@@ -541,10 +572,16 @@ class Query(graphene.ObjectType):
         if kwargs.get("result"):
             filters.append(Q(result=kwargs["result"]))
 
+        records = scope(MuseVerificationRecord.objects.filter(*filters), info.context.user,
+                        'payment_account__' + HOUSEHOLD_LOCATION)
+        return gql_optimizer.query(records.order_by('-received_at'), info)
+
+    def resolve_disbursement(self, info, **kwargs):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_paylist_search_perms)
+        from tasaf_payment.models import Disbursement
+        mine = visible_paylists(Paylist.objects.filter(is_deleted=False), info.context.user)
         return gql_optimizer.query(
-            MuseVerificationRecord.objects.filter(*filters).order_by('-received_at'),
-            info,
-        )
+            Disbursement.objects.filter(is_deleted=False, paylists__in=mine).distinct(), info)
 
     def resolve_paylist(self, info, **kwargs):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_paylist_search_perms)
@@ -559,17 +596,20 @@ class Query(graphene.ObjectType):
         if kwargs.get("payment_cycle_id"):
             filters.append(Q(payment_cycle_id=kwargs["payment_cycle_id"]))
 
-        items = (PaylistItem.objects.filter(paylist=OuterRef('pk'), is_deleted=False)
-                 .order_by().values('paylist').annotate(n=Count('id')).values('n'))
+        user = info.context.user
+        mine = scope(PaylistItem.objects.filter(paylist=OuterRef('pk'), is_deleted=False), user,
+                     ITEM_HOUSEHOLD_LOCATION)
+        items = mine.order_by().values('paylist').annotate(n=Count('id')).values('n')
         return gql_optimizer.query(
-            Paylist.objects.filter(*filters).annotate(_item_count=Subquery(items)), info)
+            visible_paylists(Paylist.objects.filter(*filters), user).annotate(_item_count=Subquery(items)), info)
 
     def resolve_paylist_item(self, info, **kwargs):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_paylist_search_perms)
         filters = [Q(is_deleted=False)]
 
         filters.extend(paylist_item_filters(**kwargs))
-        return gql_optimizer.query(PaylistItem.objects.filter(*filters), info)
+        items = scope(PaylistItem.objects.filter(*filters), info.context.user, ITEM_HOUSEHOLD_LOCATION)
+        return gql_optimizer.query(items, info)
 
     def resolve_unapplied_items_export(self, info, **kwargs):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_return_feedback_search_perms)
@@ -585,38 +625,43 @@ class Query(graphene.ObjectType):
         from tasaf_payment.reports import export_paylist_items
         if kwargs.get("muse_reference"):
             kwargs["muse_reference__icontains"] = kwargs.pop("muse_reference")
-        items = PaylistItem.objects.filter(*paylist_item_filters(**kwargs), is_deleted=False)
+        items = scope(PaylistItem.objects.filter(*paylist_item_filters(**kwargs), is_deleted=False),
+                      info.context.user, ITEM_HOUSEHOLD_LOCATION)
         return export_paylist_items(info.context.user, items)
 
     def resolve_paylist_pdf_rows(self, info, paylist_uuid):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_paylist_search_perms)
         from tasaf_payment.reports import paylist_pdf_rows
-        paylist = Paylist.objects.filter(uuid=paylist_uuid, is_deleted=False).first()
-        return paylist_pdf_rows(paylist) if paylist else []
+        user = info.context.user
+        paylist = visible_paylist(user, uuid=paylist_uuid)
+        return paylist_pdf_rows(paylist, location_q(user, ITEM_HOUSEHOLD_LOCATION)) if paylist else []
 
     def resolve_paylist_pdf_breakdown(self, info, paylist_uuid):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_paylist_search_perms)
         from tasaf_payment.reports import paylist_pdf_breakdown
-        paylist = Paylist.objects.filter(uuid=paylist_uuid, is_deleted=False).first()
-        return paylist_pdf_breakdown(paylist) if paylist else None
+        user = info.context.user
+        paylist = visible_paylist(user, uuid=paylist_uuid)
+        return paylist_pdf_breakdown(paylist, location_q(user, ITEM_HOUSEHOLD_LOCATION)) if paylist else None
 
     def resolve_paylist_benefit_breakdown(self, info, paylist_uuid):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_paylist_search_perms)
         from tasaf_payment.breakdown import batch_breakdown
-        paylist = Paylist.objects.filter(uuid=paylist_uuid, is_deleted=False).select_related(
-            'payroll__payment_plan').first()
+        paylist = visible_paylists(Paylist.objects.filter(uuid=paylist_uuid, is_deleted=False),
+                                   info.context.user).select_related('payroll__payment_plan').first()
         return batch_breakdown(paylist) if paylist else None
 
     def resolve_paylist_benefit_breakdown_export(self, info, paylist_uuid):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_paylist_search_perms)
         from tasaf_payment.breakdown import export_breakdown
-        paylist = Paylist.objects.filter(uuid=paylist_uuid, is_deleted=False).select_related(
-            'payroll__payment_plan').first()
+        paylist = visible_paylists(Paylist.objects.filter(uuid=paylist_uuid, is_deleted=False),
+                                   info.context.user).select_related('payroll__payment_plan').first()
         return export_breakdown(info.context.user, paylist) if paylist else None
 
     def resolve_paylist_fsp_options(self, info, paylist_uuid):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_paylist_search_perms)
         from tasaf_payment.muse.setup import paylist_fsps
+        if not visible_paylist(info.context.user, uuid=paylist_uuid):
+            return []
         return [FspProviderGQLType(**row) for row in paylist_fsps(paylist_uuid)]
 
     def resolve_paylist_muse_log(self, info, paylist_uuid, limit=None):
@@ -626,7 +671,7 @@ class Query(graphene.ObjectType):
         except ImportError:
             return []
         from tasaf_payment.muse.inbound import muse_feedback
-        paylist = Paylist.objects.filter(uuid=paylist_uuid).first()
+        paylist = visible_paylist(info.context.user, uuid=paylist_uuid)
         if not paylist:
             return []
         match = Q(paylist_uuid=str(paylist.uuid))
@@ -650,7 +695,9 @@ class Query(graphene.ObjectType):
         if kwargs.get("paylist_uuid"):
             filters.append(Q(paylist_item__paylist__uuid=kwargs["paylist_uuid"]))
 
-        return gql_optimizer.query(ReturnFeedback.objects.filter(*filters), info)
+        feedback = scope(ReturnFeedback.objects.filter(*filters), info.context.user,
+                         'paylist_item__' + ITEM_HOUSEHOLD_LOCATION)
+        return gql_optimizer.query(feedback, info)
 
     def resolve_verification_record(self, info, **kwargs):
         # Legacy NIDA audit trail — read-only
@@ -658,7 +705,9 @@ class Query(graphene.ObjectType):
         filters = []
         if kwargs.get("payment_account_uuid"):
             filters.append(Q(payment_account__uuid=kwargs["payment_account_uuid"]))
-        return gql_optimizer.query(VerificationRecord.objects.filter(*filters), info)
+        records = scope(VerificationRecord.objects.filter(*filters), info.context.user,
+                        'payment_account__' + HOUSEHOLD_LOCATION)
+        return gql_optimizer.query(records, info)
 
     def resolve_epayment_beneficiary_items(self, info, **kwargs):
         """One beneficiary's full payment history, deliberately unfiltered by status.
@@ -1018,6 +1067,34 @@ class Query(graphene.ObjectType):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_reports_perms)
         return export_reconciliation(info.context.user, **_report_filters(kwargs))
 
+    @staticmethod
+    def _disbursement_items(info, disbursement_id):
+        from tasaf_payment.disbursement import visible_items
+        from tasaf_payment.models import Disbursement
+        user = info.context.user
+        Query._check_any_permission(user, [TasafPaymentConfig.gql_paylist_search_perms,
+                                           TasafPaymentConfig.gql_sign_disbursement_perms])
+        disbursement = Disbursement.objects.filter(id=disbursement_id, is_deleted=False).first()
+        if not disbursement:
+            return None, None
+        return disbursement, visible_items(disbursement, user)
+
+    def resolve_disbursement_report(self, info, disbursement_id, **kwargs):
+        from tasaf_payment.disbursement import report
+        disbursement, items = Query._disbursement_items(info, disbursement_id)
+        return report(disbursement, items) if disbursement else None
+
+    def resolve_disbursement_export(self, info, disbursement_id, **kwargs):
+        from tasaf_payment.reports import export_paylist_items
+        disbursement, items = Query._disbursement_items(info, disbursement_id)
+        return export_paylist_items(info.context.user, items) if disbursement else None
+
+    def resolve_payrolls_to_generate(self, info, **kwargs):
+        from tasaf_payment.services import PaylistService
+
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_generate_paylist_perms)
+        return PaylistService(info.context.user).payrolls_to_generate()
+
     def resolve_paylist_generation_preview(self, info, payroll_id, batch_type, destination=None, fsp_code=None,
                                            **kwargs):
         from tasaf_payment.services import PaylistService
@@ -1110,5 +1187,8 @@ class Mutation(graphene.ObjectType):
     # Paylist
     generate_paylist = GeneratePaylistMutation.Field()
     approve_paylist  = ApprovePaylistMutation.Field()
+    resubmit_disbursement = ResubmitDisbursementMutation.Field()
+    cancel_disbursement = CancelDisbursementMutation.Field()
+    remove_disbursement_payees = RemoveDisbursementPayeesMutation.Field()
     submit_paylist   = SubmitPaylistMutation.Field()
     move_rejected_to_case_management = MoveRejectedToCaseManagementMutation.Field()

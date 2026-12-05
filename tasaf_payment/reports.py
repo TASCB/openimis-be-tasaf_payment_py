@@ -46,7 +46,7 @@ def fsp_names_for_code(code):
     return [name for name in names if (resolve_fsp_code(name) or '').upper() == wanted]
 
 
-def _blank_row(code):
+def blank_row(code):
     return {
         'epayment_code': code,
         'households': set(),  # collapsed to a count before returning
@@ -63,6 +63,51 @@ def _blank_row(code):
         'secondary_student': 0,
         'items': 0,
     }
+
+
+def add_payment(row, benefit, account, net, charge):
+    row['items'] += 1
+    row['withdrawal_charges'] += as_decimal(charge)
+    row['total_paid'] += as_decimal(net)
+
+    ext = (getattr(benefit, 'json_ext', None) or {}) if benefit else {}
+    breakdown = ext.get('pct_breakdown') or {}
+
+    group_id = ext.get('beneficiary_group_id') or getattr(
+        getattr(account, 'group_beneficiary', None), 'group_id', None,
+    )
+    if group_id:
+        row['households'].add(str(group_id))
+
+    if not breakdown:
+        return
+
+    row['pct_payment'] += as_decimal(breakdown.get('base_amount'))
+    row['child_grant'] += as_decimal(breakdown.get('young_child_amount'))
+    row['disability_grant'] += as_decimal(breakdown.get('disability_amount'))
+    row['component_total'] += as_decimal(breakdown.get('raw_total'))
+
+    if int(as_decimal(breakdown.get('young_child_count'))) > 0:
+        row['has_child'] += 1
+    row['primary_student'] += int(as_decimal(breakdown.get('primary_count')))
+    row['secondary_student'] += int(as_decimal(breakdown.get('secondary_count')))
+
+
+def finish_rows(rows):
+    out = []
+    for code in sorted(rows):
+        row = dict(rows[code])
+        row['households'] = len(row['households'])
+        out.append(row)
+
+    totals = blank_row('TOTAL')
+    totals['households'] = sum(r['households'] for r in out)
+    for key in ('withdrawal_charges', 'pct_payment', 'child_grant', 'disability_grant',
+                'ei_payment', 'pwp_payment', 'component_total', 'total_paid'):
+        totals[key] = sum((r[key] for r in out), Decimal('0'))
+    for key in ('has_child', 'primary_student', 'secondary_student', 'items'):
+        totals[key] = sum(r[key] for r in out)
+    return out, totals
 
 
 def epayment_summary_by_fsp(payment_cycle_id=None, date_from=None, date_to=None,
@@ -102,49 +147,12 @@ def epayment_summary_by_fsp(payment_cycle_id=None, date_from=None, date_to=None,
 
         row = rows[code]
         if row is None:
-            row = rows[code] = _blank_row(code)
+            row = rows[code] = blank_row(code)
 
-        row['items'] += 1
-        row['withdrawal_charges'] += as_decimal(item.charge_amount)
-        # Entitlement, not the grossed-up transfer -- what beneficiaries received.
-        row['total_paid'] += as_decimal(item.net_amount if item.net_amount is not None else item.amount)
+        add_payment(row, item.benefit_consumption, account, item.net_amount if item.net_amount is not None
+                    else item.amount, item.charge_amount)
 
-        benefit = item.benefit_consumption
-        ext = (getattr(benefit, 'json_ext', None) or {}) if benefit else {}
-        breakdown = ext.get('pct_breakdown') or {}
-
-        group_id = ext.get('beneficiary_group_id') or getattr(
-            getattr(account, 'group_beneficiary', None), 'group_id', None,
-        )
-        if group_id:
-            row['households'].add(str(group_id))
-
-        if not breakdown:
-            continue
-
-        row['pct_payment'] += as_decimal(breakdown.get('base_amount'))
-        row['child_grant'] += as_decimal(breakdown.get('young_child_amount'))
-        row['disability_grant'] += as_decimal(breakdown.get('disability_amount'))
-        row['component_total'] += as_decimal(breakdown.get('raw_total'))
-
-        if int(as_decimal(breakdown.get('young_child_count'))) > 0:
-            row['has_child'] += 1
-        row['primary_student'] += int(as_decimal(breakdown.get('primary_count')))
-        row['secondary_student'] += int(as_decimal(breakdown.get('secondary_count')))
-
-    out = []
-    for code in sorted(rows):
-        row = dict(rows[code])
-        row['households'] = len(row['households'])
-        out.append(row)
-
-    totals = _blank_row('TOTAL')
-    totals['households'] = sum(r['households'] for r in out)
-    for key in ('withdrawal_charges', 'pct_payment', 'child_grant', 'disability_grant',
-                'ei_payment', 'pwp_payment', 'component_total', 'total_paid'):
-        totals[key] = sum((r[key] for r in out), Decimal('0'))
-    for key in ('has_child', 'primary_student', 'secondary_student', 'items'):
-        totals[key] = sum(r[key] for r in out)
+    out, totals = finish_rows(rows)
 
     logger.info(
         "epayment_summary_by_fsp: %d FSP row(s), %d item(s), %s households",
@@ -401,11 +409,11 @@ def export_paylist_items(user, items):
     return export.name
 
 
-def paylist_pdf_rows(paylist):
+def paylist_pdf_rows(paylist, items_q=None):
     from tasaf_payment.muse.message import representative_names
 
     names = representative_names(paylist)
-    rows = (paylist.items.filter(is_deleted=False).exclude(status=PaylistItemStatus.WITHDRAWN)
+    rows = (paylist.items.filter(items_q or Q(), is_deleted=False).exclude(status=PaylistItemStatus.WITHDRAWN)
             .order_by('date_created', 'id')
             .values_list('payment_account__group_beneficiary__group_id',
                          'payment_account__group_beneficiary__group__code',
@@ -423,10 +431,10 @@ def paylist_pdf_rows(paylist):
 PDF_DEDUCTION_KEYS = ('education_penalty', 'health_penalty', 'overpayment')
 
 
-def paylist_pdf_breakdown(paylist):
+def paylist_pdf_breakdown(paylist, items_q=None):
     payments, deductions = defaultdict(Decimal), defaultdict(Decimal)
     gross = charges = Decimal('0')
-    rows = (paylist.items.filter(is_deleted=False).exclude(status=PaylistItemStatus.WITHDRAWN)
+    rows = (paylist.items.filter(items_q or Q(), is_deleted=False).exclude(status=PaylistItemStatus.WITHDRAWN)
             .values_list('amount', 'charge_amount', 'benefit_consumption__json_ext'))
     for amount, charge, ext in rows:
         gross += as_decimal(amount)

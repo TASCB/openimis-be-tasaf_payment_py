@@ -2,6 +2,7 @@
 
 import logging
 import uuid
+from decimal import Decimal
 from datetime import datetime, timezone
 
 from django.db import transaction
@@ -136,6 +137,9 @@ def queue_or_inline(task, task_args, inline, count_ids, label, bounded):
     result = inline(account_ids)
     result['queued'] = False
     return result
+
+
+ALL_BATCH_TYPES = 'ALL'
 
 
 def location_descendants_q(location_id, base='group_beneficiary__group__location'):
@@ -460,7 +464,8 @@ class PaylistService:
     def _resolve_destination(destination):
         """Normalise a destination to a PaymentDestination value, or None if unknown."""
         if not destination:
-            return PaymentDestination.MUSE.value
+            from tasaf_payment.apps import TasafPaymentConfig
+            destination = TasafPaymentConfig.default_payment_destination or PaymentDestination.MUSE.value
         value = str(destination).strip().upper()
         if value in PaymentDestination.values:
             return value
@@ -600,7 +605,7 @@ class PaylistService:
 
             user_pk = getattr(self.user, 'id', None)
 
-            fsp_targets = {'BANK': [('BANK', 'BANK')], 'MNO': [('MOBILE', 'MNO')]}.get(batch_type)
+            fsp_targets = PREVIEW_TARGETS.get(batch_type)
             if not fsp_targets:
                 return {'success': False, 'error': _("tasaf_payment.validation.invalid_batch_type")}
 
@@ -610,6 +615,7 @@ class PaylistService:
             ).values_list('benefit_id', flat=True)
 
             created, codes = [], {}
+            disbursement = None
 
             with transaction.atomic():
                 # One generation per payroll at a time, so two runs cannot both pass the check below.
@@ -626,8 +632,10 @@ class PaylistService:
                 if not benefits:
                     return {'success': False, 'error': _("tasaf_payment.error.benefits_already_on_paylists")}
 
+                taken = set()
                 for fsp_type, stored_type in fsp_targets:
-                    pairs = only_fsp(payable_pairs(benefits, fsp_type), fsp_code)
+                    pairs = [p for p in only_fsp(payable_pairs(benefits, fsp_type), fsp_code) if p[0].id not in taken]
+                    taken.update(b.id for b, _ in pairs)
                     if not pairs:
                         continue
                     # Re-sends are made only from the Unapplied page.
@@ -656,6 +664,9 @@ class PaylistService:
                             now = datetime.now(tz=timezone.utc)
                             # Approved on the original paylist.
                             resend = payment_type == MusePaymentType.UNAPPLIED
+                            if not resend and disbursement is None:
+                                from tasaf_payment.disbursement import DisbursementService
+                                disbursement = DisbursementService(self.user).create(payroll_id, payment_cycle_id)
                             for seq, chunk in enumerate(chunks, start=1):
                                 paylist = Paylist(
                                     payroll_id=payroll_id,
@@ -668,6 +679,7 @@ class PaylistService:
                                     json_ext={'approved_by': 'original paylist + PCT decision'} if resend else {},
                                     generated_at=now,
                                     batch_group=group_id,
+                                    disbursement=None if resend else disbursement,
                                     batch_sequence=seq,
                                     batch_total=total,
                                 )
@@ -679,8 +691,6 @@ class PaylistService:
                                 ]
                                 assign_end_to_end_ids(item_objs)
                                 PaylistItem.objects.bulk_create(item_objs, batch_size=2000)
-                                if not resend:
-                                    self._start_paylist_approval(paylist)
                                 created.append({
                                     'paylist_uuid':   str(paylist.uuid),
                                     'batch_type':     stored_type,
@@ -693,6 +703,13 @@ class PaylistService:
 
                 if not created:
                     return {'success': False, 'error': _("tasaf_payment.error.no_eligible_accounts")}
+                if disbursement is not None:
+                    from tasaf_payment.disbursement import DisbursementService
+                    try:
+                        DisbursementService(self.user).request_signatures(disbursement)
+                    except ValueError as exc:
+                        transaction.set_rollback(True)
+                        return {'success': False, 'error': str(exc)}
 
             total_items = sum(c['item_count'] for c in created)
             if skipped_on_paylist:
@@ -710,6 +727,8 @@ class PaylistService:
                 'total_items': total_items,
                 'paylist_uuid': created[0]['paylist_uuid'],
                 'item_count': total_items,
+                'disbursement_id': str(disbursement.id) if disbursement else None,
+                'disbursement_code': disbursement.code if disbursement else None,
                 'skipped_on_paylist': skipped_on_paylist,
             }
 
@@ -721,22 +740,52 @@ class PaylistService:
                 exception=exc,
             )
 
+    def payrolls_to_generate(self):
+        from payroll.models import BenefitConsumption, BenefitConsumptionStatus, Payroll, PayrollBenefitConsumption
+        out = []
+        for payroll in (Payroll.objects.filter(status__in=self.ALLOWED_PAYROLL_STATUSES, is_deleted=False)
+                        .select_related('payment_cycle').order_by('-date_created')):
+            accepted = BenefitConsumption.objects.filter(
+                id__in=PayrollBenefitConsumption.objects.filter(payroll_id=payroll.id, is_deleted=False)
+                .values('benefit_id'),
+                status=BenefitConsumptionStatus.ACCEPTED, is_deleted=False,
+            )
+            benefits = list(not_on_a_paylist(accepted))
+            if benefits:
+                ready, pairs = set(), []
+                for fsp_type, _stored in PREVIEW_TARGETS[ALL_BATCH_TYPES]:
+                    found = payable_pairs([b for b in benefits if b.id not in ready], fsp_type)
+                    ready.update(b.id for b, _ in found)
+                    pairs += found
+                if self._resolve_destination(None) == PaymentDestination.MUSE:
+                    from tasaf_payment.unapplied import provider_changed, resend_origins
+                    origins = resend_origins([b.id for b, _ in pairs])
+                    ready -= {b.id for b, a in pairs if b.id in origins and not provider_changed(origins[b.id], a)}
+                cycle = payroll.payment_cycle
+                out.append({'id': str(payroll.id), 'name': payroll.name, 'payees_left': len(benefits),
+                            'ready': len(ready),
+                            'payment_cycle_id': str(cycle.id) if cycle else None,
+                            'payment_cycle_code': getattr(cycle, 'code', None)})
+        return out
+
     @check_authentication
 
     def preview_generation(self, payroll_id, batch_type, destination=None, fsp_code=None):
         """What generating this batch would do, without writing anything: who is included (count,
-        amounts, per FSP), who is left out and why, and what will cause trouble later."""
+        amounts, per channel and FSP in the Reports summary layout), who is left out and why, and what
+        will cause trouble later. Pairs benefits exactly as generate_sync does."""
         from payroll.models import BenefitConsumption, BenefitConsumptionStatus, PayrollBenefitConsumption
         from tasaf_payment.apps import TasafPaymentConfig
         from tasaf_payment.charges import ChargeError, gross_up
         from tasaf_payment.models import FspProfile
+        from tasaf_payment.reports import blank_row, add_payment, finish_rows
 
         error = self.payroll_status_error(payroll_id)
         if error:
             return {'success': False, 'error': error}
         destination = self._resolve_destination(destination)
-        fsp_type = GENERATION_FSP_TYPES.get(batch_type)
-        if destination is None or fsp_type is None:
+        targets = PREVIEW_TARGETS.get(batch_type)
+        if destination is None or targets is None:
             return {'success': False, 'error': _("tasaf_payment.validation.invalid_batch_type")}
 
         accepted = BenefitConsumption.objects.filter(
@@ -746,65 +795,80 @@ class PaylistService:
         )
         accepted_count = accepted.count()
         benefits = list(not_on_a_paylist(accepted))
-        all_pairs = payable_pairs(benefits, fsp_type)
-        codes = {}
-        fsp_codes = sorted({fsp_code_of(a.fsp_name, codes) for _, a in all_pairs})
-        pairs = only_fsp(all_pairs, fsp_code, codes)
-        resends = 0
-        if destination == PaymentDestination.MUSE:
-            from tasaf_payment.unapplied import provider_changed, resend_origins
-            origins = resend_origins([b.id for b, _ in pairs])
-            kept = [(b, a) for b, a in pairs if b.id not in origins or provider_changed(origins[b.id], a)]
-            resends, pairs = len(pairs) - len(kept), kept
-        paired = {b.id for b, _ in all_pairs}
-        missing = [b for b in benefits if b.id not in paired]
-        reasons = exclusion_reasons([b.individual_id for b in missing], fsp_type)
+        charges_on = bool(TasafPaymentConfig.apply_withdrawal_charges)
+        profiles = {p.fsp_code: p for p in FspProfile.objects.filter(is_deleted=False)}
+        codes, fsp_codes, paired, taken = {}, set(), set(), set()
+        excluded = {'ALREADY_ON_PAYLIST': accepted_count - len(benefits), 'OTHER_FSP': 0, 'UNAPPLIED_RESEND': 0}
+        channels, per_fsp, warnings = [], {}, []
+        net_total = gross_total = 0
+        included = 0
 
-        excluded = {'ALREADY_ON_PAYLIST': accepted_count - len(benefits),
-                    'OTHER_FSP': len(all_pairs) - len(pairs) - resends, 'UNAPPLIED_RESEND': resends}
+        for fsp_type, stored_type in targets:
+            all_pairs = payable_pairs([b for b in benefits if b.id not in taken], fsp_type)
+            paired.update(b.id for b, _ in all_pairs)
+            fsp_codes.update(fsp_code_of(a.fsp_name, codes) for _, a in all_pairs)
+            pairs = only_fsp(all_pairs, fsp_code, codes)
+            taken.update(b.id for b, _ in pairs)
+            resends = 0
+            if destination == PaymentDestination.MUSE:
+                from tasaf_payment.unapplied import provider_changed, resend_origins
+                origins = resend_origins([b.id for b, _ in pairs])
+                kept = [(b, a) for b, a in pairs if b.id not in origins or provider_changed(origins[b.id], a)]
+                resends, pairs = len(pairs) - len(kept), kept
+            excluded['OTHER_FSP'] += len(all_pairs) - len(pairs) - resends
+            excluded['UNAPPLIED_RESEND'] += resends
+
+            rows, no_band = {}, {}
+            channel_net = channel_gross = 0
+            for benefit, account in pairs:
+                code = fsp_code_of(account.fsp_name, codes)
+                net, charge, gross = benefit.amount or 0, 0, benefit.amount or 0
+                if charges_on:
+                    try:
+                        net, charge, gross = gross_up(account.fsp_name, benefit.amount)
+                    except ChargeError:
+                        no_band[code] = no_band.get(code, 0) + 1
+                add_payment(rows.setdefault(code, blank_row(code)), benefit, account, net, charge)
+                fsp_row = per_fsp.setdefault(code, {'fsp_code': code, 'payments': 0, 'gross': 0})
+                fsp_row['payments'] += 1
+                fsp_row['gross'] += gross
+                channel_net += net
+                channel_gross += gross
+
+            if destination == PaymentDestination.MUSE:
+                for code, row in rows.items():
+                    p = profiles.get(code)
+                    if not (p and p.bank_name and p.bic and p.fsp_type):
+                        warnings.append({'code': 'FSP_MISSING_MUSE_DETAILS', 'fsp_code': code,
+                                         'payments': row['items'], 'awaiting_muse': fsp_type == 'MOBILE'})
+            for code, count in no_band.items():
+                warnings.append({'code': 'NO_CHARGE_BAND', 'fsp_code': code, 'payments': count})
+
+            summary_rows, totals = finish_rows(rows)
+            channels.append({'batch_type': stored_type, 'included': len(pairs),
+                             'net_total': float(channel_net), 'gross_total': float(channel_gross),
+                             'rows': [_jsonable(r) for r in summary_rows], 'totals': _jsonable(totals)})
+            included += len(pairs)
+            net_total += channel_net
+            gross_total += channel_gross
+
+        missing = [b for b in benefits if b.id not in paired]
+        reasons = combined_exclusion_reasons([b.individual_id for b in missing], [t for t, _ in targets])
         for b in missing:
             reason = reasons.get(b.individual_id, 'NO_ACCOUNT')
             excluded[reason] = excluded.get(reason, 0) + 1
 
-        charges_on = bool(TasafPaymentConfig.apply_withdrawal_charges)
-        profiles = {p.fsp_code: p for p in FspProfile.objects.filter(is_deleted=False)}
-        per_fsp, no_band = {}, {}
-        net_total = gross_total = 0
-        for benefit, account in pairs:
-            name = account.fsp_name
-            code = fsp_code_of(name, codes)
-            net, gross = benefit.amount or 0, benefit.amount or 0
-            if charges_on:
-                try:
-                    net, _charge, gross = gross_up(name, benefit.amount)
-                except ChargeError:
-                    no_band[code] = no_band.get(code, 0) + 1
-            row = per_fsp.setdefault(code, {'fsp_code': code, 'payments': 0, 'gross': 0})
-            row['payments'] += 1
-            row['gross'] += gross
-            net_total += net
-            gross_total += gross
-
-        warnings = []
-        if destination == PaymentDestination.MUSE:
-            for code, row in per_fsp.items():
-                p = profiles.get(code)
-                if not (p and p.bank_name and p.bic and p.fsp_type):
-                    warnings.append({'code': 'FSP_MISSING_MUSE_DETAILS', 'fsp_code': code, 'payments': row['payments'],
-                                     'awaiting_muse': fsp_type == 'MOBILE'})
-        for code, count in no_band.items():
-            warnings.append({'code': 'NO_CHARGE_BAND', 'fsp_code': code, 'payments': count})
-
         return {
             'success': True,
             'accepted': accepted_count,
-            'included': len(pairs),
+            'included': included,
             'net_total': float(net_total),
             'gross_total': float(gross_total),
             'charges_applied': charges_on,
+            'channels': channels,
             'per_fsp': sorted(({**r, 'gross': float(r['gross'])} for r in per_fsp.values()),
                               key=lambda r: -r['payments']),
-            'fsp_codes': fsp_codes,
+            'fsp_codes': sorted(fsp_codes),
             'excluded': {k: v for k, v in excluded.items() if v},
             'warnings': warnings,
         }
@@ -860,22 +924,6 @@ class PaylistService:
             org_end_to_end_id=original_end_to_end_id(origin) if origin is not None else None,
         )
 
-    def _start_paylist_approval(self, paylist):
-        """Kick off the two-level PAYMENT_APPROVAL sign-off in the generic Approval Engine.
-        Best-effort — never breaks paylist generation."""
-        try:
-            from approval.services import ApprovalService
-        except Exception as exc:
-            logger.warning("tasaf_payment: approval engine unavailable (%s)", exc)
-            return
-        try:
-            summary = describe_paylist(paylist)
-            res = ApprovalService(self.user).request_approval(paylist, 'PAYMENT_APPROVAL', summary=summary)
-            if not res.get('success'):
-                logger.error("tasaf_payment: paylist %s approval start failed: %s", paylist.uuid, res)
-        except Exception:  # noqa: BLE001 — generation stands; approve() refuses without a request
-            logger.exception("tasaf_payment: paylist %s approval start error", paylist.uuid)
-
     def approve(self, paylist_uuid: str) -> dict:
         """Sign the current step of the two-person approval; a paylist without one is refused."""
         try:
@@ -887,6 +935,8 @@ class PaylistService:
             refusal = _wrong_type_refusal(paylist)
             if refusal:
                 return refusal
+            if paylist.disbursement_id:
+                return {'success': False, 'error': _("tasaf_payment.error.signed_on_disbursement")}
 
             appr = open_approval_request(paylist)
             if not appr:
@@ -1056,6 +1106,12 @@ class PaylistService:
 
 
 GENERATION_FSP_TYPES = {'BANK': 'BANK', 'MNO': 'MOBILE'}
+PREVIEW_TARGETS = {'BANK': [('BANK', 'BANK')], 'MNO': [('MOBILE', 'MNO')],
+                   ALL_BATCH_TYPES: [('BANK', 'BANK'), ('MOBILE', 'MNO')]}
+
+
+def _jsonable(row):
+    return {k: float(v) if isinstance(v, Decimal) else v for k, v in row.items()}
 
 
 def eligible_accounts(individual_ids, fsp_type):
@@ -1136,6 +1192,15 @@ def exclusion_reasons(individual_ids, fsp_type):
     return reasons
 
 
+def combined_exclusion_reasons(individual_ids, fsp_types):
+    per_type = [exclusion_reasons(individual_ids, t) for t in fsp_types]
+    reasons = {}
+    for individual in individual_ids:
+        found = [r[individual] for r in per_type if r.get(individual) != 'OTHER_CHANNEL']
+        reasons[individual] = found[0] if found else 'OTHER_CHANNEL'
+    return reasons
+
+
 def benefits_on_a_paylist():
     """Benefit ids already on a live paylist. A benefit is paid from one paylist only; a batch
     rejected at approval releases its benefits, and so does a payee returned unpaid unless it was carried
@@ -1196,6 +1261,12 @@ def approval_progress(paylist, user):
     """Signatures so far and whether ``user`` may sign next; None unless awaiting approval."""
     if paylist.status != PaylistStatus.PENDING_APPROVAL:
         return None
+    if paylist.disbursement_id:
+        from tasaf_payment.disbursement import progress
+        found = progress(paylist.disbursement, user)
+        if found:
+            return {**found, 'canSign': False, 'reason': 'approval.on_disbursement',
+                    'disbursementId': str(paylist.disbursement_id), 'disbursementCode': paylist.disbursement.code}
     from approval.models import ApprovalDecision
     from approval.services import REQUESTER_REFUSAL, ApprovalService
     req = open_approval_request(paylist)

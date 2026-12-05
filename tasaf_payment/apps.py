@@ -35,6 +35,7 @@ DEFAULT_CONFIG = {
     "gql_generate_paylist_perms":        ["270302"],
     "gql_approve_paylist_perms":         ["270303"],
     "gql_submit_paylist_perms":          ["270304"],
+    "gql_sign_disbursement_perms":       ["270305"],
     # Entity 04: Return feedback
     "gql_return_feedback_search_perms":  ["270401"],
     "gql_unapplied_decide_perms":        ["270402"],
@@ -53,6 +54,7 @@ DEFAULT_CONFIG = {
     "gql_muse_settings_propose_perms": ["270902"],
     "gql_muse_settings_approve_perms": ["270903"],
     "muse_change_approval_flow": "MUSE_SETTINGS_CHANGE",
+    "disbursement_approval_flow": "DISBURSEMENT_APPROVAL",
     # SEND: real GovESB send. RECORD_ONLY: demo servers without GovESB — marks SUBMITTED unsent.
     "muse_submit_mode": "SEND",
     "muse_send_max_attempts": 3,
@@ -140,6 +142,7 @@ DEFAULT_CONFIG = {
     "charges_require_approval": True,
 
     "paylist_max_batch_size": 50000,
+    "default_payment_destination": "MUSE",
     "paylist_async_threshold": 20000,
     # Service account attributed to gateway callbacks (no logged-in user exists).
     "inbound_system_username": "Admin",
@@ -162,6 +165,7 @@ class TasafPaymentConfig(AppConfig):
     gql_generate_paylist_perms = None
     gql_approve_paylist_perms = None
     gql_submit_paylist_perms = None
+    gql_sign_disbursement_perms = None
     gql_return_feedback_search_perms = None
     gql_unapplied_decide_perms = None
     gql_unapplied_manage_perms = None
@@ -174,6 +178,7 @@ class TasafPaymentConfig(AppConfig):
     gql_muse_settings_propose_perms = None
     gql_muse_settings_approve_perms = None
     muse_change_approval_flow = None
+    disbursement_approval_flow = None
     muse_submit_mode = None
     muse_send_max_attempts = None
     muse_send_backoff_seconds = None
@@ -215,6 +220,7 @@ class TasafPaymentConfig(AppConfig):
     charges_require_approval = True
 
     paylist_max_batch_size = None
+    default_payment_destination = "MUSE"
     paylist_async_threshold = None
     inbound_system_username = None
 

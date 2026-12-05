@@ -167,5 +167,17 @@ def bind_service_signals():
             on_muse_change_finalized,
             bind_type=ServiceSignalBindType.AFTER,
         )
+        from tasaf_payment.disbursement import on_approval_finalized as on_disbursement_finalized
+        from tasaf_payment.disbursement import on_returned_for_correction
+        bind_service_signal(
+            'approval_service.finalized',
+            on_disbursement_finalized,
+            bind_type=ServiceSignalBindType.AFTER,
+        )
+        bind_service_signal(
+            'approval_service.return_for_correction',
+            on_returned_for_correction,
+            bind_type=ServiceSignalBindType.AFTER,
+        )
     except Exception as exc:
         logger.warning("tasaf_payment: approval-engine binding skipped (%s)", exc)

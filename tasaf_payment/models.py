@@ -267,6 +267,32 @@ class VerificationRecord(HistoryModel):
 
 # ─── Paylist ───
 
+class DisbursementStatus(models.TextChoices):
+    PENDING_APPROVAL = 'PENDING_APPROVAL', _("PENDING_APPROVAL")
+    RETURNED = 'RETURNED', _("RETURNED")
+    APPROVED = 'APPROVED', _("APPROVED")
+    CANCELLED = 'CANCELLED', _("CANCELLED")
+
+
+class Disbursement(HistoryModel):
+    code = models.CharField(max_length=32, unique=True)
+    payroll = models.ForeignKey('payroll.Payroll', on_delete=models.DO_NOTHING, null=True, blank=True,
+                                related_name='disbursements')
+    payment_cycle = models.ForeignKey('payment_cycle.PaymentCycle', on_delete=models.DO_NOTHING, null=True,
+                                      blank=True, related_name='disbursements')
+    status = models.CharField(max_length=20, choices=DisbursementStatus.choices,
+                              default=DisbursementStatus.PENDING_APPROVAL)
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    approved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'tasaf_Disbursement'
+        indexes = [models.Index(fields=['status'], name='tasaf_disb_status_idx')]
+
+    def __str__(self):
+        return f"Disbursement {self.code} {self.status}"
+
+
 class Paylist(HistoryBusinessModel):
     """Dispatch batch sent to MUSE; one payroll may give several (BANK and MNO, split by size)."""
     payroll = models.ForeignKey(
@@ -311,6 +337,8 @@ class Paylist(HistoryBusinessModel):
     payment_type = models.CharField(max_length=10, choices=MusePaymentType.choices,
                                     default=MusePaymentType.PAYMENT)
     batch_group = models.UUIDField(null=True, blank=True, db_index=True)
+    disbursement = models.ForeignKey(Disbursement, on_delete=models.DO_NOTHING, null=True, blank=True,
+                                     related_name='paylists')
     batch_sequence = models.IntegerField(null=True, blank=True)
     batch_total = models.IntegerField(null=True, blank=True)
     json_ext = models.JSONField(db_column='Json_ext', blank=True, default=dict)

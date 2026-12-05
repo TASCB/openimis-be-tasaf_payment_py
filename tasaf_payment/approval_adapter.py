@@ -29,6 +29,11 @@ class PaylistApprovalAdapter:
                 logger.warning("paylist adapter: Paylist %s not found", appr.object_id)
                 return
 
+            if paylist.status != PaylistStatus.PENDING_APPROVAL:
+                logger.warning("paylist adapter: paylist %s is %s, %s ignored",
+                               paylist.id, paylist.status, data.get('decision'))
+                return
+
             # The engine passes its service instance; its user signed the final decision.
             user = getattr(kwargs.get('cls_'), 'user', None) or inbound_audit_user(paylist)
             decision = data.get('decision')

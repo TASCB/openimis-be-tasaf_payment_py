@@ -108,7 +108,7 @@ class RunBatchPreAuditInputType(OpenIMISMutation.Input):
 class GeneratePaylistInputType(OpenIMISMutation.Input):
     # Payroll / PaymentCycle are HistoryModels with UUID primary keys.
     payroll_id       = graphene.UUID(required=True)
-    batch_type       = graphene.String(required=True)   # BANK / MNO
+    batch_type       = graphene.String(required=True)
     payment_cycle_id = graphene.UUID(required=False)
     destination      = graphene.String(required=False)   # MUSE / GEPG — defaults to MUSE
     fsp_code         = graphene.String(required=False)
@@ -385,7 +385,8 @@ class GeneratePaylistMutation(BaseMutation):
         _require_perms(user, TasafPaymentConfig.gql_generate_paylist_perms)
         if not data.get('payroll_id'):
             raise ValidationError(_("tasaf_payment.validation.payroll_id_required"))
-        if data.get('batch_type') not in BatchType.values:
+        from tasaf_payment.services import ALL_BATCH_TYPES
+        if data.get('batch_type') not in [*BatchType.values, ALL_BATCH_TYPES]:
             raise ValidationError(_("tasaf_payment.validation.invalid_batch_type"))
         destination = data.get('destination')
         if destination and destination not in PaymentDestination.values:
@@ -452,6 +453,65 @@ class SubmitPaylistMutation(BaseMutation):
             raise Exception(result.get('error') or result.get('detail') or 'Paylist submission failed')
 
     class Input(SubmitPaylistInputType):
+        pass
+
+
+class DisbursementInputType(OpenIMISMutation.Input):
+    disbursement_id = graphene.UUID(required=True)
+    reason = graphene.String(required=False)
+
+
+class RemoveDisbursementPayeesInputType(OpenIMISMutation.Input):
+    disbursement_id = graphene.UUID(required=True)
+    item_uuids = graphene.List(graphene.UUID, required=True)
+    reason = graphene.String(required=False)
+
+
+class _DisbursementAction:
+    _mutation_module = TasafPaymentConfig.name
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        _require_perms(user, TasafPaymentConfig.gql_generate_paylist_perms)
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        from tasaf_payment.disbursement import DisbursementService
+        result = cls._run(DisbursementService(user), data)
+        if not result.get('success'):
+            raise ValidationError(result.get('error') or 'Disbursement action failed')
+
+
+class ResubmitDisbursementMutation(_DisbursementAction, BaseMutation):
+    _mutation_class = "ResubmitDisbursementMutation"
+
+    @staticmethod
+    def _run(service, data):
+        return service.resubmit(data['disbursement_id'])
+
+    class Input(DisbursementInputType):
+        pass
+
+
+class CancelDisbursementMutation(_DisbursementAction, BaseMutation):
+    _mutation_class = "CancelDisbursementMutation"
+
+    @staticmethod
+    def _run(service, data):
+        return service.cancel(data['disbursement_id'], data.get('reason'))
+
+    class Input(DisbursementInputType):
+        pass
+
+
+class RemoveDisbursementPayeesMutation(_DisbursementAction, BaseMutation):
+    _mutation_class = "RemoveDisbursementPayeesMutation"
+
+    @staticmethod
+    def _run(service, data):
+        return service.remove_payees(data['disbursement_id'], data.get('item_uuids'), data.get('reason'))
+
+    class Input(RemoveDisbursementPayeesInputType):
         pass
 
 

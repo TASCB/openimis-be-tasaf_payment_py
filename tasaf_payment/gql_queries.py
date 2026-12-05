@@ -7,6 +7,7 @@ from graphene_django.filter import TypedFilter
 from core import ExtendedConnection
 from tasaf_payment.models import (
     AccountCheckJob,
+    Disbursement,
     GepgVerificationItem,
     TipsLookupItem,
     PaylistItemStatus,
@@ -238,6 +239,37 @@ class MuseVerificationRecordGQLType(DjangoObjectType):
             "payment_account__id": ["exact"],
         }
         connection_class = ExtendedConnection
+
+
+class DisbursementGQLType(DjangoObjectType):
+    uuid = graphene.String(source='uuid')
+    totals = graphene.JSONString()
+    approval = graphene.JSONString()
+    returned = graphene.JSONString()
+
+    class Meta:
+        model = Disbursement
+        interfaces = (graphene.relay.Node,)
+        filter_fields = {
+            "id": ["exact"],
+            "code": ["exact", "icontains"],
+            "status": ["exact"],
+            "payroll__id": ["exact"],
+            "payment_cycle__id": ["exact"],
+            "submitted_at": ["exact", "lt", "lte", "gt", "gte"],
+        }
+        connection_class = ExtendedConnection
+
+    def resolve_totals(root, info):
+        from tasaf_payment.disbursement import totals
+        return totals(root)
+
+    def resolve_approval(root, info):
+        from tasaf_payment.disbursement import progress
+        return progress(root, info.context.user)
+
+    def resolve_returned(root, info):
+        return (root.json_ext or {}).get('returned')
 
 
 class PaylistGQLType(DjangoObjectType):
