@@ -62,6 +62,27 @@ class TipsLookupDbTest(TestCase):
             response = TipsMessageView.as_view()(http)
         return json.loads(response.content)
 
+    def test_batches_made_in_the_same_second_get_distinct_msg_ids(self):
+        with mock.patch('tasaf_payment.tips.sender._config',
+                        side_effect=lambda name, default=None: 1 if name == 'tips_bulk_max_rows' else default), \
+                mock.patch('tasaf_payment.tips.message.new_msg_id',
+                           side_effect=['TASAF_05122026090000AAAA', 'TASAF_05122026090000AAAA',
+                                        'TASAF_05122026090000BBBB']):
+            result, _producer = self.dispatch(OK)
+        self.assertEqual(result['count'], 2)
+        self.assertEqual(sorted(TipsLookupRequest.objects.values_list('msg_id', flat=True)),
+                         ['TASAF_05122026090000AAAA', 'TASAF_05122026090000BBBB'])
+
+    def test_an_id_taken_by_another_worker_meanwhile_is_drawn_again(self):
+        from tasaf_payment.tips.sender import create_lookup
+        TipsLookupRequest.objects.create(msg_id='TASAF_05122026090000CCCC', fsp_code='X', tips_code='501',
+                                         item_count=0)
+        with mock.patch('tasaf_payment.tips.sender.new_lookup_msg_id',
+                        side_effect=['TASAF_05122026090000CCCC', 'TASAF_05122026090000DDDD']):
+            request = create_lookup(fsp_code='X', tips_code='501', item_count=0)
+        self.assertEqual(request.msg_id, 'TASAF_05122026090000DDDD')
+        self.assertEqual(TipsLookupRequest.objects.count(), 2)
+
     def test_bulk_lookup_is_sent_on_the_bulk_topic_without_headers(self):
         result, producer = self.dispatch(OK)
         self.assertEqual((result['success'], result['count']), (True, 2))

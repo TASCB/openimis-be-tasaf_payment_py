@@ -37,6 +37,30 @@ def blocked():
     return None
 
 
+def new_lookup_msg_id():
+    from tasaf_payment.models import TipsLookupRequest
+    for _ in range(20):
+        msg_id = tips_message.new_msg_id()
+        if not TipsLookupRequest.objects.filter(msg_id=msg_id).exists():
+            return msg_id
+    raise RuntimeError('Could not draw an unused TIPS msgId')
+
+
+def create_lookup(**fields):
+    from django.db import IntegrityError, transaction
+    from tasaf_payment.models import TipsLookupRequest
+    for _ in range(5):
+        msg_id = new_lookup_msg_id()
+        try:
+            with transaction.atomic():
+                return TipsLookupRequest.objects.create(msg_id=msg_id, **fields)
+        except IntegrityError:
+            if not TipsLookupRequest.objects.filter(msg_id=msg_id).exists():
+                raise
+            logger.info("TIPS msgId %s taken meanwhile, drawing again", msg_id)
+    raise RuntimeError('Could not save a TIPS lookup under an unused msgId')
+
+
 def identifier_of(account):
     kind = 'MSISDN' if (account.fsp_type or '').upper() == 'MOBILE' else 'BANK'
     return kind, tips_message.normalise_identifier(kind, account.account_number)
@@ -127,8 +151,7 @@ class TipsLookupSender:
             for (code, tips_code), members in sorted(groups.items()):
                 for start in range(0, len(members), size):
                     part = members[start:start + size]
-                    request = TipsLookupRequest.objects.create(
-                        msg_id=tips_message.new_msg_id(),
+                    request = create_lookup(
                         kind=tips_message.SINGLE if len(part) == 1 and single_ok else tips_message.BULK,
                         fsp_code=code, tips_code=tips_code, item_count=len(part),
                         requested_by=getattr(self.user, 'username', '') or '', after_change=after_change)
