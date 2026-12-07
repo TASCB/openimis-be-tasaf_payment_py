@@ -347,12 +347,12 @@ BULK_ACTIONS = (*UnappliedAction.values, SUGGESTED)
 NO_SUGGESTION_REASON = "MUSE's reason is not in the reason table, so there is no suggested action"
 
 
-def bulk_items(item_uuids=None, **filters):
+def bulk_items(item_uuids=None, user=None, **filters):
     from tasaf_payment.schema import paylist_item_filters
     qs = PaylistItem.objects.filter(awaiting_action(), is_deleted=False, paylist__is_deleted=False)
     if item_uuids:
         return qs.filter(uuid__in=item_uuids)
-    return qs.filter(*paylist_item_filters(**{k: v for k, v in filters.items() if k != 'resolution'}))
+    return qs.filter(*paylist_item_filters(user, **{k: v for k, v in filters.items() if k != 'resolution'}))
 
 
 def _annotated(qs):

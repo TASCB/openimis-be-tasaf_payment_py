@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from django.db import transaction
 
+from tasaf_payment.masking import number_for
 from tasaf_payment.models import (
     AccountCheckJob, AccountCheckResult, AccountCheckRow, AccountCheckSource, AccountCheckStatus,
 )
@@ -776,7 +777,8 @@ def export(user, job):
     writer = csv.writer(out)
     writer.writerow(EXPORT_COLUMNS)
     for row in job.rows.order_by('row_number').iterator(chunk_size=2000):
-        writer.writerow([row.hhid, row.name, row.account_number, row.fsp_code or row.fsp, row.provider_name,
+        writer.writerow([row.hhid, row.name, number_for(user, row.account_number), row.fsp_code or row.fsp,
+                         row.provider_name,
                          '' if row.match_score is None else row.match_score,
                          RESULT_LABELS.get(row.result, row.result), row.problem or row.reason])
     filename = f"{_uuid.uuid4()}.csv"

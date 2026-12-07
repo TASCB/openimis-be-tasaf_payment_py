@@ -8,6 +8,7 @@ from core.schema import OrderedDjangoFilterConnectionField
 from core.services import wait_for_mutation
 from core.utils import append_validity_filter
 from tasaf_payment.apps import TasafPaymentConfig
+from tasaf_payment.masking import mask_json_fields, mask_number_fields, number_lookup, sees_full_numbers
 from tasaf_payment.scope import (
     HOUSEHOLD_LOCATION, ITEM_HOUSEHOLD_LOCATION, location_q, scope, visible_paylist, visible_paylists,
 )
@@ -170,7 +171,7 @@ def unapplied_bulk_filter_args():
     )
 
 
-def paylist_item_filters(**kwargs):
+def paylist_item_filters(user=None, **kwargs):
     filters = []
     if kwargs.get("paylist_uuid"):
         filters.append(Q(paylist__uuid=kwargs["paylist_uuid"]))
@@ -181,7 +182,8 @@ def paylist_item_filters(**kwargs):
     if kwargs.get("muse_reference__icontains"):
         filters.append(Q(muse_reference__icontains=kwargs["muse_reference__icontains"].strip()))
     if kwargs.get("account_number"):
-        filters.append(Q(payment_account__account_number__icontains=kwargs["account_number"].strip()))
+        lookup = number_lookup(user) if user else 'icontains'
+        filters.append(Q(**{f'payment_account__account_number__{lookup}': kwargs["account_number"].strip()}))
     if kwargs.get("fsp_name"):
         filters.append(Q(payment_account__fsp_name__icontains=kwargs["fsp_name"].strip()))
     if kwargs.get("fsp_code"):
@@ -560,6 +562,10 @@ class Query(graphene.ObjectType):
         if kwargs.get("location_id"):
             from tasaf_payment.services import location_descendants_q
             filters.append(location_descendants_q(kwargs["location_id"]))
+        if not sees_full_numbers(info.context.user):
+            for lookup in ("account_number__icontains", "account_number__istartswith"):
+                if kwargs.get(lookup):
+                    filters.append(Q(account_number=kwargs[lookup].strip()))
 
         accounts = scope(PaymentAccount.objects.filter(*filters), info.context.user, HOUSEHOLD_LOCATION)
         return gql_optimizer.query(accounts, info)
@@ -610,7 +616,7 @@ class Query(graphene.ObjectType):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_paylist_search_perms)
         filters = [Q(is_deleted=False)]
 
-        filters.extend(paylist_item_filters(**kwargs))
+        filters.extend(paylist_item_filters(info.context.user, **kwargs))
         items = scope(PaylistItem.objects.filter(*filters), info.context.user, ITEM_HOUSEHOLD_LOCATION)
         return gql_optimizer.query(items, info)
 
@@ -619,8 +625,9 @@ class Query(graphene.ObjectType):
         from tasaf_payment.reports import export_unapplied_items
         for key in ('file_format', 'fields', 'fields_columns'):
             kwargs.pop(key, None)
-        items = PaylistItem.objects.filter(*paylist_item_filters(**kwargs), is_deleted=False,
-                                           status=PaylistItemStatus.UNAPPLIED)
+        items = scope(PaylistItem.objects.filter(*paylist_item_filters(info.context.user, **kwargs),
+                                                 is_deleted=False, status=PaylistItemStatus.UNAPPLIED),
+                      info.context.user, ITEM_HOUSEHOLD_LOCATION)
         return export_unapplied_items(info.context.user, items)
 
     def resolve_paylist_items_export(self, info, **kwargs):
@@ -628,7 +635,8 @@ class Query(graphene.ObjectType):
         from tasaf_payment.reports import export_paylist_items
         if kwargs.get("muse_reference"):
             kwargs["muse_reference__icontains"] = kwargs.pop("muse_reference")
-        items = scope(PaylistItem.objects.filter(*paylist_item_filters(**kwargs), is_deleted=False),
+        items = scope(PaylistItem.objects.filter(*paylist_item_filters(info.context.user, **kwargs),
+                                                 is_deleted=False),
                       info.context.user, ITEM_HOUSEHOLD_LOCATION)
         return export_paylist_items(info.context.user, items)
 
@@ -687,7 +695,8 @@ class Query(graphene.ObjectType):
             muse_reference=r.muse_reference, esb_request_id=r.esb_request_id,
             http_status_code=r.http_status_code, item_count=r.item_count,
             amount=float(r.amount) if r.amount is not None else None, benefit_code=r.benefit_code,
-            error_message=r.error_message, response_body=(r.response_body or '')[:2000],
+            error_message=r.error_message,
+            response_body=(r.response_body or '')[:2000] if sees_full_numbers(info.context.user) else '',
             muse_feedback=muse_feedback(r.response_body),
         ) for r in rows]
 
@@ -940,7 +949,7 @@ class Query(graphene.ObjectType):
         Query._check_any_permission(info.context.user, [
             TasafPaymentConfig.gql_muse_settings_search_perms, TasafPaymentConfig.gql_payment_account_search_perms])
         from tasaf_payment.tips.history import item_rows
-        return item_rows(msg_id, offset=offset, limit=limit, search=search)
+        return item_rows(info.context.user, msg_id, offset=offset, limit=limit, search=search)
 
     def resolve_gepg_readiness(self, info, **kwargs):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_muse_settings_search_perms)
@@ -996,7 +1005,8 @@ class Query(graphene.ObjectType):
         Query._check_any_permission(info.context.user, [
             TasafPaymentConfig.gql_muse_settings_search_perms, TasafPaymentConfig.gql_payment_account_search_perms])
         from tasaf_payment.gepg.history import item_rows
-        return item_rows(acc_verif_id, offset=offset, limit=limit, search=search, decision=decision)
+        return item_rows(info.context.user, acc_verif_id, offset=offset, limit=limit, search=search,
+                         decision=decision)
 
     def resolve_gepg_verification_items_export(self, info, acc_verif_id, search='', decision='', **kwargs):
         Query._check_any_permission(info.context.user, [
@@ -1047,7 +1057,8 @@ class Query(graphene.ObjectType):
         from tasaf_payment.returned import UnappliedDecisionError, bulk_items, bulk_preview
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_unapplied_decide_perms)
         try:
-            return bulk_preview(info.context.user, action, note, bulk_items(item_uuids, **filters))
+            return bulk_preview(info.context.user, action, note,
+                                bulk_items(item_uuids, user=info.context.user, **filters))
         except UnappliedDecisionError as exc:
             return {'error': str(exc)}
 
@@ -1156,6 +1167,10 @@ class Query(graphene.ObjectType):
                 if perms and user.has_perms(perms):
                     return
         raise PermissionError(_("Unauthorized"))
+
+
+mask_json_fields(Query)
+mask_number_fields(PaymentAccountGQLType)
 
 
 class Mutation(graphene.ObjectType):

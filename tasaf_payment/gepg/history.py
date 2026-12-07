@@ -37,13 +37,14 @@ ITEM_FIELDS = ('item_id', 'acc_num', 'expected_name', 'acc_name', 'status', 'acc
                'decision', 'answered_at')
 
 
-def _items(acc_verif_id, search='', decision=''):
+def _items(user, acc_verif_id, search='', decision=''):
     from django.db.models import F
+    from tasaf_payment.masking import search_q
     from tasaf_payment.models import GepgVerificationItem
     qs = GepgVerificationItem.objects.filter(request__acc_verif_id=acc_verif_id)
     search = (search or '').strip()
     if search:
-        qs = qs.filter(Q(acc_num__icontains=search) | Q(expected_name__icontains=search)
+        qs = qs.filter(search_q(user, 'acc_num', search) | Q(expected_name__icontains=search)
                        | Q(acc_name__icontains=search)
                        | Q(payment_account__group_beneficiary__group__code__icontains=search))
     if decision == 'NONE':
@@ -53,8 +54,8 @@ def _items(acc_verif_id, search='', decision=''):
     return qs.order_by('id').annotate(hhid=F('payment_account__group_beneficiary__group__code'))
 
 
-def item_rows(acc_verif_id, offset=0, limit=100, search='', decision=''):
-    qs = _items(acc_verif_id, search, decision)
+def item_rows(user, acc_verif_id, offset=0, limit=100, search='', decision=''):
+    qs = _items(user, acc_verif_id, search, decision)
     offset, limit = max(0, int(offset or 0)), max(1, min(int(limit or 100), 500))
     rows = list(qs.values(*ITEM_FIELDS, 'hhid')[offset:offset + limit])
     for row in rows:
@@ -77,14 +78,15 @@ def export_items(user, acc_verif_id, search='', decision=''):
 
     from django.core.files.base import ContentFile
     from core.models import ExportableQueryModel
+    from tasaf_payment.masking import number_for
 
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(EXPORT_COLUMNS)
-    for row in _items(acc_verif_id, search, decision).values(*ITEM_FIELDS, 'hhid').iterator(chunk_size=2000):
+    for row in _items(user, acc_verif_id, search, decision).values(*ITEM_FIELDS, 'hhid').iterator(chunk_size=2000):
         answered = row['answered_at']
         writer.writerow([
-            row['item_id'], row['hhid'] or '', row['acc_num'], row['expected_name'], row['acc_name'],
+            row['item_id'], row['hhid'] or '', number_for(user, row['acc_num']), row['expected_name'], row['acc_name'],
             row['acc_sts_code'], row['acc_sts_desc'],
             DECISION_LABELS.get(row['decision']) or STATUS_LABELS.get(row['status'], row['status']),
             answered.strftime('%Y-%m-%d %H:%M') if answered else '',

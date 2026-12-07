@@ -6,6 +6,7 @@ from tasaf_payment.models import (Disbursement, DisbursementStatus, Paylist, Pay
                                   PaymentAccount, PreAuditStatus, VerificationStatus)
 from tasaf_payment.services import ALL_BATCH_TYPES, PaylistService, not_on_a_paylist
 
+AUDITOR = 'Internal Auditor'
 SIGNERS = ('Disbursement Signer - Director of Programs', 'Disbursement Signer - Executive Director',
            'Disbursement Signer - DFA')
 
@@ -33,10 +34,11 @@ class DisbursementDbTest(TestCase):
                     .values('paylist__payroll_id').annotate(n=Count('paylist__batch_type', distinct=True))
                     .order_by('-n').values_list('paylist__payroll_id', flat=True))
         self.payroll_id = payrolls.first()
-        users = [_user(login) for login in ('tz_pct_manager', 'tz_dp', 'tz_approver', 'tz_approver2')]
+        users = [_user(login) for login in ('tz_pct_manager', 'tz_auditor', 'tz_dp', 'tz_approver', 'tz_approver2')]
         if not self.payroll_id or not all(users):
             self.skipTest('needs a payroll with paylists and the tz_* test users')
-        self.maker, self.dp, self.ed, self.dfa = users
+        self.maker, self.auditor, self.dp, self.ed, self.dfa = users
+        _give_role(self.auditor, AUDITOR)
         for user, role in zip((self.dp, self.ed, self.dfa), SIGNERS):
             _give_role(user, role)
         _give_role(self.maker, 'PCT Manager')
@@ -127,19 +129,23 @@ class DisbursementDbTest(TestCase):
         self.assertEqual(disbursement.status, DisbursementStatus.PENDING_APPROVAL)
         req = self.request(disbursement)
         self.assertEqual([s.label for s in req.steps.order_by('order')],
-                         ['Director of Programs', 'Executive Director', 'Director of Finance and Administration'])
+                         ['Internal Audit clearance', 'Director of Programs', 'Executive Director',
+                          'Director of Finance and Administration'])
 
-    def test_three_signatures_in_order_approve_every_paylist(self):
+    def test_audit_clearance_then_three_signatures_approve_every_paylist(self):
         disbursement = self.generate()
-        for user in (self.dp, self.ed, self.dfa):
+        for user in (self.auditor, self.dp, self.ed, self.dfa):
             self.assertTrue(self.sign(user, disbursement)['success'])
         self.assertEqual(disbursement.status, DisbursementStatus.APPROVED)
         self.assertEqual(set(disbursement.paylists.values_list('status', flat=True)), {PaylistStatus.APPROVED})
 
     def test_each_step_is_its_signer_roles_only(self):
         disbursement = self.generate()
-        self.assertFalse(self.sign(self.ed, disbursement)['success'])
+        self.assertFalse(self.sign(self.dp, disbursement)['success'])
         self.assertFalse(self.sign(self.maker, disbursement)['success'])
+        self.assertTrue(self.sign(self.auditor, disbursement)['success'])
+        self.assertFalse(self.sign(self.auditor, disbursement)['success'])
+        self.assertFalse(self.sign(self.ed, disbursement)['success'])
         self.assertTrue(self.sign(self.dp, disbursement)['success'])
         self.assertFalse(self.sign(self.dp, disbursement)['success'])
         self.assertEqual(disbursement.status, DisbursementStatus.PENDING_APPROVAL)
@@ -147,6 +153,7 @@ class DisbursementDbTest(TestCase):
     def test_a_payment_approver_without_the_signer_role_cannot_sign(self):
         from core.models import Role, UserRole
         disbursement = self.generate()
+        self.sign(self.auditor, disbursement)
         UserRole.objects.filter(user=self.dp.i_user, role__name=SIGNERS[0]).delete()
         cache.clear()
         self.assertFalse(self.sign(self.dp, disbursement)['success'])
@@ -160,6 +167,7 @@ class DisbursementDbTest(TestCase):
     def test_reject_sends_it_back_to_pct_m_and_resubmit_starts_again(self):
         from tasaf_payment.disbursement import DisbursementService
         disbursement = self.generate()
+        self.sign(self.auditor, disbursement)
         self.sign(self.dp, disbursement)
         self.sign(self.ed, disbursement, approve=False, comment='Check Monduli totals')
         self.assertEqual(disbursement.status, DisbursementStatus.RETURNED)
@@ -174,7 +182,8 @@ class DisbursementDbTest(TestCase):
     def test_removed_payees_free_their_benefits(self):
         from tasaf_payment.disbursement import DisbursementService
         disbursement = self.generate()
-        self.sign(self.dp, disbursement, approve=False)
+        self.sign(self.auditor, disbursement, approve=False, comment='Wrong household in Monduli')
+        self.assertEqual(disbursement.json_ext['returned']['step'], 'Internal Audit clearance')
         item = PaylistItem.objects.filter(paylist__disbursement=disbursement, is_deleted=False).first()
         result = DisbursementService(self.maker).remove_payees(disbursement.id, [item.id], 'Wrong household')
         self.assertTrue(result['success'], result.get('error'))
@@ -184,7 +193,7 @@ class DisbursementDbTest(TestCase):
     def test_cancel_releases_every_benefit(self):
         from tasaf_payment.disbursement import DisbursementService
         disbursement = self.generate()
-        self.sign(self.dp, disbursement, approve=False)
+        self.sign(self.auditor, disbursement, approve=False)
         benefits = PaylistItem.objects.filter(paylist__disbursement=disbursement).values('benefit_consumption_id')
         self.assertTrue(DisbursementService(self.maker).cancel(disbursement.id, 'Wrong window')['success'])
         disbursement.refresh_from_db()

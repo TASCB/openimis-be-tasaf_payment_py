@@ -36,12 +36,13 @@ ITEM_FIELDS = ('identifier_type', 'identifier', 'fsp_code', 'expected_name', 'fu
                'error_description', 'decision', 'answered_at')
 
 
-def item_rows(msg_id, offset=0, limit=100, search=''):
+def item_rows(user, msg_id, offset=0, limit=100, search=''):
+    from tasaf_payment.masking import search_q
     from tasaf_payment.models import TipsLookupItem
     qs = TipsLookupItem.objects.filter(request__msg_id=msg_id)
     search = (search or '').strip()
     if search:
-        qs = qs.filter(Q(identifier__icontains=search) | Q(expected_name__icontains=search)
+        qs = qs.filter(search_q(user, 'identifier', search) | Q(expected_name__icontains=search)
                        | Q(full_name__icontains=search)
                        | Q(payment_account__group_beneficiary__group__code__icontains=search))
     qs = qs.order_by('id').annotate(hhid=F('payment_account__group_beneficiary__group__code'))

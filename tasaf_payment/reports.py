@@ -16,6 +16,7 @@ from django.db.models import Q
 
 from tasaf_payment.charges import resolve_fsp_code
 from tasaf_payment.compliance import as_decimal
+from tasaf_payment.masking import number_for
 from tasaf_payment.models import PaylistItem, PaylistItemStatus
 
 logger = logging.getLogger(__name__)
@@ -316,7 +317,7 @@ def export_unapplied_items(user, items):
         records.append(dict(zip(UNAPPLIED_EXPORT_COLUMNS, [
             group.code if group else '',
             account.account_name or '' if account else '',
-            account.account_number if account else '',
+            number_for(user, account.account_number) if account else '',
             account.fsp_name if account else '',
             float(item.amount) if item.amount is not None else None,
             item.paylist.muse_batch_reference or '' if item.paylist_id else '',
@@ -387,7 +388,8 @@ def export_paylist_items(user, items):
             payee_code(group),
             names.get(group.id, '') if group else '',
             item.benefit_consumption.code if item.benefit_consumption_id else '',
-            account.account_number, account.account_name or '', account.fsp_name, account.fsp_type,
+            number_for(user, account.account_number), account.account_name or '', account.fsp_name,
+            account.fsp_type,
             *_location_names(group.location if group else None),
             amount(item.amount), amount(item.net_amount), amount(item.charge_amount),
             item.status, item.muse_reference or '', item.return_reason or '',

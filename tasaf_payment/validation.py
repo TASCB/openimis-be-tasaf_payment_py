@@ -16,6 +16,7 @@ class PaymentAccountValidation(BaseModelValidation):
             *validate_required_field(data, 'fsp_name'),
             *validate_fsp_type(data),
             *validate_mobile_number(data),
+            *validate_not_masked(data),
         ]
         if errors:
             from django.core.exceptions import ValidationError
@@ -29,6 +30,7 @@ class PaymentAccountValidation(BaseModelValidation):
             *validate_fsp_type(data),
             *validate_mobile_number(data, existing),
             *validate_paid_account_lock(data, existing),
+            *validate_not_masked(data),
         ]
         if errors:
             from django.core.exceptions import ValidationError
@@ -43,6 +45,13 @@ class PaymentAccountValidation(BaseModelValidation):
 def validate_required_field(data, field):
     if not data.get(field):
         return [{"message": _("tasaf_payment.validation.%s_required" % field)}]
+    return []
+
+
+def validate_not_masked(data):
+    from tasaf_payment.masking import contains_mask
+    if any(contains_mask(data.get(field)) for field in ('account_number', 'contact_phone')):
+        return [{"message": _("tasaf_payment.validation.masked_number")}]
     return []
 
 

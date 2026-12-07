@@ -1078,7 +1078,7 @@ class DecideUnappliedPaymentsMutation(OpenIMISMutation):
             client_mutation_id = data.pop('client_mutation_id', None)
             data.pop('client_mutation_label', None)
             action, note = data.pop('action'), data.pop('note', None)
-            items = bulk_items([str(u) for u in data.pop('item_uuids', None) or []], **data)
+            items = bulk_items([str(u) for u in data.pop('item_uuids', None) or []], user=user, **data)
             result = queue_bulk_decide(user, action, note, items)
             if client_mutation_id:
                 cache.set(BULK_OUTCOME_KEY.format(client_mutation_id), result, 24 * 3600)
