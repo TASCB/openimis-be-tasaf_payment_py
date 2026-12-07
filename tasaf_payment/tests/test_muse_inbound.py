@@ -29,6 +29,13 @@ class MuseInboundPureTest(SimpleTestCase):
         for raw, status in sent.items():
             self.assertEqual(mi.BATCH_STATUSES.get(mi.batch_status_key(raw)), status, raw)
 
+    def test_ignored_batch_status_says_why(self):
+        self.assertEqual(mi._ignored_note('SENT_TO_BANK', 'ACCEPTED_BY_BANK'),
+                         'Ignored: older than the current status (accepted by bank)')
+        self.assertEqual(mi._ignored_note('ACCEPTED', 'CLOSED'), 'Ignored: paylist is already closed')
+        self.assertEqual(mi._ignored_note('REJECTED', 'SENT_TO_BANK'),
+                         'Rejection ignored: paylist is already sent to bank; check with MUSE')
+
     def test_rejected_ack_carries_the_reason(self):
         ack = mi.ack_message('RESPONSE', 'SP1', 'No paylist was sent with msgId', status='REJECTED')['message']
         self.assertEqual(ack['messageSummary'], {'orgMessageType': 'RESPONSE', 'orgMsgId': 'SP1',

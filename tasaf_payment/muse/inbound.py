@@ -129,6 +129,19 @@ def batch_status_key(raw):
     return ' '.join(str(raw or '').upper().replace('_', ' ').split())
 
 
+def _words(status):
+    return str(status).replace('_', ' ').lower()
+
+
+def _ignored_note(status, current):
+    from tasaf_payment.models import PAYLIST_IN_FLIGHT_STATUSES
+    if current not in PAYLIST_IN_FLIGHT_STATUSES:
+        return f'Ignored: paylist is already {_words(current)}'
+    if status == 'REJECTED':
+        return f'Rejection ignored: paylist is already {_words(current)}; check with MUSE'
+    return f'Ignored: older than the current status ({_words(current)})'
+
+
 def _batch(message_type, header, summary):
     from tasaf_payment.models import Paylist, PaymentDestination
     from tasaf_payment.muse.rejection import handle_batch_rejection
@@ -157,7 +170,7 @@ def _batch(message_type, header, summary):
                                           muse_time(header.get('createdAt')))
         rejection = (handle_batch_rejection(paylist, summary.get('statusDesc'))
                      if applied and status == 'REJECTED' else None)
-    note = '' if applied else f'{status} not applied: paylist is {paylist.status}'
+    note = '' if applied else _ignored_note(status, paylist.status)
     if applied and during_send:
         note = f'applied during send (paylist was {was})'
     if rejection:
