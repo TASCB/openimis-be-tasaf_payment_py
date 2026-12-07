@@ -1187,3 +1187,91 @@ class ResendAccountCheckMutation(OpenIMISMutation):
     def async_mutate(cls, user, **data):
         from tasaf_payment.account_check import queue_resend
         return _send_account_check(queue_resend, user, data['job_uuid'])
+
+
+class CycleClosureInputType(OpenIMISMutation.Input):
+    payment_cycle_id = graphene.UUID(required=True)
+    note = graphene.String(required=True)
+
+
+class _CycleClosureAction:
+    _mutation_module = TasafPaymentConfig.name
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        _require_perms(user, TasafPaymentConfig.gql_cycle_closure_request_perms)
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        from tasaf_payment.closure import ClosureService
+        result = cls._run(ClosureService(user), data)
+        if not result.get('success'):
+            raise ValidationError(result.get('error') or 'Closure request failed')
+
+
+class RequestCycleClosureMutation(_CycleClosureAction, BaseMutation):
+    _mutation_class = "RequestCycleClosureMutation"
+
+    @staticmethod
+    def _run(service, data):
+        return service.request_close(data['payment_cycle_id'], data.get('note'))
+
+    class Input(CycleClosureInputType):
+        pass
+
+
+class ConfirmPaaReviewMutation(BaseMutation):
+    _mutation_class = "ConfirmPaaReviewMutation"
+    _mutation_module = TasafPaymentConfig.name
+
+    class Input(OpenIMISMutation.Input):
+        review_id = graphene.UUID(required=True)
+        note = graphene.String()
+        exclusions = graphene.JSONString()
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        _require_perms(user, TasafPaymentConfig.gql_paa_review_confirm_perms)
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        from tasaf_payment.paa import PaaReviewService
+        exclusions = data.get('exclusions') or []
+        if not isinstance(exclusions, list):
+            raise ValidationError(_("tasaf_payment.error.paa_bad_exclusions"))
+        try:
+            PaaReviewService(user).confirm(data['review_id'], data.get('note') or '', exclusions)
+        except ValueError as exc:
+            raise ValidationError(str(exc))
+
+
+class OverridePaaReviewMutation(BaseMutation):
+    _mutation_class = "OverridePaaReviewMutation"
+    _mutation_module = TasafPaymentConfig.name
+
+    class Input(OpenIMISMutation.Input):
+        review_id = graphene.UUID(required=True)
+        reason = graphene.String(required=True)
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        _require_perms(user, TasafPaymentConfig.gql_paa_review_override_perms)
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        from tasaf_payment.paa import PaaReviewService
+        try:
+            PaaReviewService(user).override(data['review_id'], data.get('reason'))
+        except ValueError as exc:
+            raise ValidationError(str(exc))
+
+
+class RequestCycleReopenMutation(_CycleClosureAction, BaseMutation):
+    _mutation_class = "RequestCycleReopenMutation"
+
+    @staticmethod
+    def _run(service, data):
+        return service.request_reopen(data['payment_cycle_id'], data.get('note'))
+
+    class Input(CycleClosureInputType):
+        pass

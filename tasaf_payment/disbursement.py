@@ -180,6 +180,8 @@ class DisbursementService:
         from approval.services import ApprovalService
         from tasaf_payment.models import DisbursementStatus
 
+        from tasaf_payment.closure import require_open
+        require_open(disbursement.payment_cycle_id)
         flow = ApprovalFlow.objects.filter(code=flow_code(), is_active=True, is_deleted=False).first()
         steps = (flow.config or {}).get('steps') if flow else None
         if not steps or any(not s.get('assigned_role_id') for s in steps):
@@ -200,6 +202,9 @@ class DisbursementService:
             return None, _("tasaf_payment.error.disbursement_not_found")
         if disbursement.status != DisbursementStatus.RETURNED:
             return None, _("tasaf_payment.error.disbursement_not_returned")
+        from tasaf_payment.closure import is_closed
+        if is_closed(disbursement.payment_cycle_id):
+            return None, _("tasaf_payment.error.cycle_closed")
         return disbursement, None
 
     def resubmit(self, disbursement_id):

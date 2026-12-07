@@ -1,0 +1,142 @@
+from datetime import date, timedelta
+from unittest import mock
+
+from django.core.cache import cache
+from django.db.models import Count, Q
+from django.test import TestCase
+
+from tasaf_payment import paa
+from tasaf_payment.apps import TasafPaymentConfig
+from tasaf_payment.models import PaaDistrictReview, PaaReviewStatus, PaymentAccount
+from tasaf_payment.paa import PaaReviewError, PaaReviewService
+from tasaf_payment.tests.test_disbursement_db import _user
+
+
+def _busiest_cycle():
+    from payment_cycle.models import PaymentCycle
+    return (PaymentCycle.objects.filter(is_deleted=False, payroll__status='APPROVE_FOR_PAYMENT',
+                                        payroll__is_deleted=False)
+            .annotate(n=Count('payroll__payrollbenefitconsumption')).order_by('-n').first())
+
+
+class PaaReviewDbTest(TestCase):
+
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        self.cycle, self.user = _busiest_cycle(), _user('tz_maker')
+        if not self.cycle or not self.user:
+            self.skipTest('needs an approved payroll in a payment cycle and the tz_maker user')
+        PaaDistrictReview.objects.filter(payment_cycle=self.cycle).delete()
+        type(self.cycle).objects.filter(id=self.cycle.id).update(end_date=date.today() + timedelta(days=5))
+        self.cycle.refresh_from_db()
+        patcher = mock.patch.object(TasafPaymentConfig, 'paa_review_from', '2000-01-01')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        scope = mock.patch('tasaf_payment.paa.visible_reviews',
+                           side_effect=lambda user, cid: PaaDistrictReview.objects.filter(
+                               payment_cycle_id=cid, is_deleted=False))
+        scope.start()
+        self.addCleanup(scope.stop)
+        generated = mock.patch('tasaf_payment.paa._used_by_generate', return_value=False)
+        self.generated = generated.start()
+        self.addCleanup(generated.stop)
+        self.assertTrue(paa.ensure_reviews(self.cycle))
+        self.reviews = list(PaaDistrictReview.objects.filter(payment_cycle=self.cycle))
+
+    def pairs(self):
+        accounts = PaymentAccount.objects.filter(
+            is_deleted=False, **{f'{paa.GB_DISTRICT}__in': [r.district_id for r in self.reviews]})[:40]
+        return [(mock.Mock(json_ext={}), account) for account in accounts]
+
+    def test_without_the_setting_nothing_is_held(self):
+        with mock.patch.object(TasafPaymentConfig, 'paa_review_from', None):
+            pairs = self.pairs()
+            self.assertEqual(paa.hold_back(self.cycle, pairs), (pairs, 0))
+
+    def test_one_review_per_district_and_none_twice(self):
+        self.assertEqual({r.district_id for r in self.reviews}, paa.cycle_districts(self.cycle))
+        self.assertEqual(paa.ensure_reviews(self.cycle), 0)
+        self.assertTrue(all(r.status == PaaReviewStatus.PENDING and r.deadline == self.cycle.end_date
+                            for r in self.reviews))
+
+    def test_pending_districts_are_held_and_a_confirmed_one_is_released(self):
+        pairs = self.pairs()
+        if not pairs:
+            self.skipTest('no payment accounts in the cycle districts')
+        self.assertEqual(paa.hold_back(self.cycle, pairs), ([], len(pairs)))
+        district = PaymentAccount.objects.filter(id=pairs[0][1].id).values_list(paa.GB_DISTRICT, flat=True)[0]
+        review = next(r for r in self.reviews if r.district_id == district)
+        PaaReviewService(self.user).confirm(review.id, 'All checked')
+        kept, held = paa.hold_back(self.cycle, pairs)
+        self.assertTrue(kept)
+        self.assertEqual(len(kept) + held, len(pairs))
+        review.refresh_from_db()
+        self.assertEqual((review.status, review.decided_by), (PaaReviewStatus.CONFIRMED, self.user.username))
+
+    def test_an_excluded_household_stays_out(self):
+        account = self.pairs()[0][1] if self.pairs() else None
+        if not account:
+            self.skipTest('no payment accounts in the cycle districts')
+        row = PaymentAccount.objects.filter(id=account.id).values(
+            'group_beneficiary_id', 'group_beneficiary__group__code', paa.GB_DISTRICT).first()
+        review = next(r for r in self.reviews if r.district_id == row[paa.GB_DISTRICT])
+        PaaReviewService(self.user).confirm(review.id, '', [
+            {'hhid': row['group_beneficiary__group__code'], 'reason': 'Household moved away'}])
+        review.refresh_from_db()
+        self.assertEqual(review.status, PaaReviewStatus.CONFIRMED_WITH_EXCLUSIONS)
+        self.assertIn(row['group_beneficiary_id'], paa.excluded_beneficiaries(self.cycle.id))
+        self.assertEqual(paa.hold_back(self.cycle, [(mock.Mock(json_ext={}), account)])[1], 1)
+
+    def test_exclusions_need_a_reason_and_a_household_of_the_district(self):
+        review = self.reviews[0]
+        with self.assertRaises(PaaReviewError):
+            PaaReviewService(self.user).confirm(review.id, '', [{'hhid': 'X', 'reason': ' '}])
+        with self.assertRaises(PaaReviewError):
+            PaaReviewService(self.user).confirm(review.id, '', [{'hhid': 'NO-SUCH-HH', 'reason': 'Gone'}])
+
+    def test_after_the_deadline_only_tmu_can_release_and_needs_a_reason(self):
+        review = self.reviews[0]
+        PaaDistrictReview.objects.filter(id=review.id).update(deadline=date.today() - timedelta(days=1))
+        with self.assertRaises(PaaReviewError):
+            PaaReviewService(self.user).confirm(review.id, 'Late')
+        with self.assertRaises(PaaReviewError):
+            PaaReviewService(self.user).override(review.id, ' ')
+        PaaReviewService(self.user).override(review.id, 'Council confirmed by phone')
+        review.refresh_from_db()
+        self.assertEqual(review.status, PaaReviewStatus.OVERRIDDEN)
+        with self.assertRaises(PaaReviewError):
+            PaaReviewService(self.user).override(review.id, 'Again')
+
+    def test_a_district_already_on_paylists_cannot_be_changed(self):
+        self.generated.return_value = True
+        with self.assertRaises(PaaReviewError):
+            PaaReviewService(self.user).confirm(self.reviews[0].id, 'Too late')
+
+    def test_a_closed_cycle_refuses_review_decisions(self):
+        with mock.patch('tasaf_payment.closure.is_closed', return_value=True):
+            with self.assertRaises(ValueError):
+                PaaReviewService(self.user).confirm(self.reviews[0].id, 'Late')
+
+    def test_another_districts_user_cannot_decide(self):
+        with mock.patch('tasaf_payment.paa.visible_reviews',
+                        return_value=PaaDistrictReview.objects.filter(Q(pk__in=[]))):
+            with self.assertRaises(PaaReviewError):
+                PaaReviewService(self.user).confirm(self.reviews[0].id, 'Mine')
+
+    def test_held_payees_are_carried_to_the_next_window(self):
+        from payroll.models import Payroll
+        plan = (Payroll.objects.filter(payment_cycle=self.cycle, is_deleted=False, status='APPROVE_FOR_PAYMENT')
+                .values_list('payment_plan__benefit_plan_id', flat=True).first())
+        held = paa.held_benefits(self.cycle, plan)
+        if not held:
+            self.skipTest('every payee of the cycle is already on a paylist')
+        with mock.patch('tasaf_payment.carryover.previous_cycle', return_value=self.cycle), \
+                mock.patch('tasaf_payment.carryover.withdrawn_unpaid') as withdrawn:
+            withdrawn.return_value.filter.return_value.select_related.return_value = []
+            from tasaf_payment.carryover import uncollected_by_beneficiary
+            carry = uncollected_by_beneficiary(self.cycle, plan)
+        rows = [r for entry in carry.values() for r in entry['from']]
+        self.assertTrue(rows)
+        self.assertTrue(all(r['reason'] == 'PAA_REVIEW' for r in rows))
+        self.assertLessEqual(set(carry), set(held.values()))

@@ -87,6 +87,7 @@ class SubmitBlockTest(SimpleTestCase):
         query.filter.return_value.select_related.return_value.first.return_value = SimpleNamespace()
         with mock.patch.object(services.Paylist, 'objects', query), \
                 mock.patch('tasaf_payment.breakdown.batch_breakdown', return_value=blocked), \
+                mock.patch.object(services, '_closed_cycle_refusal', return_value=None), \
                 mock.patch.object(services, '_claim_submit') as claim:
             result = services.PaylistService(mock.Mock(is_authenticated=True)).submit('p-1')
         claim.assert_not_called()

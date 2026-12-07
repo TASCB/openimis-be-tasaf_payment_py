@@ -45,6 +45,13 @@ DEFAULT_CONFIG = {
     "gql_dashboard_perms":               ["270501"],
     # Auditor-facing reports — deliberately separate from the operational rights.
     "gql_reports_perms":                 ["270801"],
+    "gql_audit_reports_perms":           ["270802"],
+    "gql_cycle_closure_search_perms":    ["271101"],
+    "gql_cycle_closure_request_perms":   ["271102"],
+    "gql_cycle_closure_approve_perms":   ["271103"],
+    "gql_paa_review_search_perms":       ["271001"],
+    "gql_paa_review_confirm_perms":      ["271002"],
+    "gql_paa_review_override_perms":     ["271003"],
     # Entity 06: Muse verification records
     "gql_muse_verification_search_perms": ["270601"],
 
@@ -144,6 +151,8 @@ DEFAULT_CONFIG = {
     "paylist_max_batch_size": 50000,
     "default_payment_destination": "MUSE",
     "paylist_async_threshold": 20000,
+    "paa_review_from": None,
+    "audit_report_export_limit": 50000,
     # Service account attributed to gateway callbacks (no logged-in user exists).
     "inbound_system_username": "Admin",
 }
@@ -171,6 +180,13 @@ class TasafPaymentConfig(AppConfig):
     gql_unapplied_manage_perms = None
     gql_dashboard_perms = None
     gql_reports_perms = None
+    gql_audit_reports_perms = None
+    gql_cycle_closure_search_perms = None
+    gql_cycle_closure_request_perms = None
+    gql_cycle_closure_approve_perms = None
+    gql_paa_review_search_perms = None
+    gql_paa_review_confirm_perms = None
+    gql_paa_review_override_perms = None
     gql_muse_verification_search_perms = None
     gql_withdrawal_charge_search_perms = None
     gql_withdrawal_charge_manage_perms = None
@@ -222,6 +238,8 @@ class TasafPaymentConfig(AppConfig):
     paylist_max_batch_size = None
     default_payment_destination = "MUSE"
     paylist_async_threshold = None
+    paa_review_from = None
+    audit_report_export_limit = None
     inbound_system_username = None
 
     def ready(self):
@@ -232,6 +250,9 @@ class TasafPaymentConfig(AppConfig):
 
         from tasaf_payment.signals import bind_service_signals
         bind_service_signals()
+
+        from tasaf_payment.closure import connect_signals
+        connect_signals()
 
     @classmethod
     def __load_config(cls, cfg):

@@ -49,7 +49,8 @@ from tasaf_payment.gql_mutations import (
     GeneratePaylistMutation,
     ApprovePaylistMutation,
     CancelDisbursementMutation,
-    RemoveDisbursementPayeesMutation,
+    RemoveDisbursementPayeesMutation, RequestCycleClosureMutation, RequestCycleReopenMutation,
+    ConfirmPaaReviewMutation, OverridePaaReviewMutation,
     ResubmitDisbursementMutation,
     SubmitPaylistMutation,
     MoveRejectedToCaseManagementMutation,
@@ -420,6 +421,16 @@ class Query(graphene.ObjectType):
                                           location_id=graphene.Int(), kind=graphene.String(),
                                           search=graphene.String(), offset=graphene.Int(), limit=graphene.Int(),
                                           refresh=graphene.Boolean())
+    cycle_closure = graphene.Field(graphene.JSONString, payment_cycle_id=graphene.UUID(required=True),
+                                   description="Closure status, checklist and history of one payment cycle")
+    cycle_closures = graphene.Field(graphene.JSONString, description="Recent payment cycles with closure status")
+    audit_report = graphene.Field(graphene.JSONString, kind=graphene.String(required=True),
+                                  date_from=graphene.Date(), date_to=graphene.Date(), search=graphene.String(),
+                                  page=graphene.Int(), page_size=graphene.Int(), export=graphene.Boolean(),
+                                  description="Audit reports for auditors: one page of rows, or CSV with export")
+    paa_review_cycles = graphene.Field(graphene.JSONString, description="Recent payment cycles under PAA review")
+    paa_reviews = graphene.Field(graphene.JSONString, payment_cycle_id=graphene.UUID(required=True),
+                                 description="PAA district reviews of one payment cycle in the user's districts")
     pre_audit_household = graphene.Field(graphene.JSONString, payment_cycle_id=graphene.UUID(required=True),
                                          group_id=graphene.UUID(), hhid=graphene.String())
     gepg_verification_items = graphene.Field(graphene.JSONString,
@@ -979,6 +990,64 @@ class Query(graphene.ObjectType):
                                offset=max(offset or 0, 0), limit=min(max(limit or 50, 1), 500),
                                refresh=bool(refresh))
 
+    def resolve_cycle_closure(self, info, payment_cycle_id, **kwargs):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_cycle_closure_search_perms)
+        from payment_cycle.models import PaymentCycle
+        from tasaf_payment.closure import checklist, closure_of, history
+        cycle = PaymentCycle.objects.filter(id=payment_cycle_id, is_deleted=False).first()
+        if not cycle:
+            return None
+        closure = closure_of(cycle.id)
+        return {
+            'payment_cycle_id': str(cycle.id), 'code': cycle.code, 'end_date': str(cycle.end_date),
+            'status': closure.status if closure else 'OPEN',
+            'pending_action': closure.pending_action if closure else None,
+            'closed_at': closure.closed_at.isoformat() if closure and closure.closed_at else None,
+            'checklist': checklist(cycle), 'history': history(cycle.id),
+        }
+
+    def resolve_audit_report(self, info, kind, date_from=None, date_to=None, search=None, page=0, page_size=25,
+                             export=False, **kwargs):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_audit_reports_perms)
+        from tasaf_payment.audit_reports import AuditReportError, report_csv, report_page
+        try:
+            if export:
+                return {'csv': report_csv(info.context.user, kind, date_from, date_to, search)}
+            return report_page(info.context.user, kind, date_from, date_to, search, page, page_size)
+        except AuditReportError as exc:
+            raise ValueError(_(str(exc)))
+
+    def resolve_paa_review_cycles(self, info, **kwargs):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_paa_review_search_perms)
+        from payment_cycle.models import PaymentCycle
+        from tasaf_payment.paa import review_required
+        cycles = PaymentCycle.objects.filter(is_deleted=False).order_by('-start_date')[:24]
+        return [{'id': str(c.id), 'code': c.code, 'start_date': c.start_date.isoformat(),
+                 'end_date': c.end_date.isoformat()} for c in cycles if review_required(c)]
+
+    def resolve_paa_reviews(self, info, payment_cycle_id, **kwargs):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_paa_review_search_perms)
+        from payment_cycle.models import PaymentCycle
+        from tasaf_payment.paa import review_required, review_rows
+        cycle = PaymentCycle.objects.filter(id=payment_cycle_id, is_deleted=False).first()
+        if cycle is None:
+            raise ValueError(_("tasaf_payment.error.cycle_not_found"))
+        required = review_required(cycle)
+        return {'payment_cycle_id': str(cycle.id), 'code': cycle.code, 'end_date': cycle.end_date.isoformat(),
+                'required': required, 'reviews': review_rows(info.context.user, cycle) if required else []}
+
+    def resolve_cycle_closures(self, info, **kwargs):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_cycle_closure_search_perms)
+        from payment_cycle.models import PaymentCycle
+        cycles = (PaymentCycle.objects.filter(is_deleted=False).order_by('-start_date')
+                  .values('id', 'code', 'start_date', 'end_date', 'tasaf_closure__status',
+                          'tasaf_closure__pending_action', 'tasaf_closure__closed_at')[:100])
+        return [{'id': str(c['id']), 'code': c['code'], 'start_date': str(c['start_date']),
+                 'end_date': str(c['end_date']), 'status': c['tasaf_closure__status'] or 'OPEN',
+                 'pending_action': c['tasaf_closure__pending_action'],
+                 'closed_at': c['tasaf_closure__closed_at'].isoformat() if c['tasaf_closure__closed_at'] else None}
+                for c in cycles]
+
     def resolve_pre_audit_household(self, info, payment_cycle_id, group_id=None, hhid=None, **kwargs):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_pre_audit_search_perms)
         from tasaf_payment.household import household_detail
@@ -1219,5 +1288,9 @@ class Mutation(graphene.ObjectType):
     resubmit_disbursement = ResubmitDisbursementMutation.Field()
     cancel_disbursement = CancelDisbursementMutation.Field()
     remove_disbursement_payees = RemoveDisbursementPayeesMutation.Field()
+    request_cycle_closure = RequestCycleClosureMutation.Field()
+    request_cycle_reopen = RequestCycleReopenMutation.Field()
+    confirm_paa_review = ConfirmPaaReviewMutation.Field()
+    override_paa_review = OverridePaaReviewMutation.Field()
     submit_paylist   = SubmitPaylistMutation.Field()
     move_rejected_to_case_management = MoveRejectedToCaseManagementMutation.Field()

@@ -293,6 +293,90 @@ class Disbursement(HistoryModel):
         return f"Disbursement {self.code} {self.status}"
 
 
+class CycleClosureStatus(models.TextChoices):
+    OPEN = 'OPEN', _("OPEN")
+    PENDING_APPROVAL = 'PENDING_APPROVAL', _("PENDING_APPROVAL")
+    CLOSED = 'CLOSED', _("CLOSED")
+
+
+class CycleClosureAction(models.TextChoices):
+    CLOSE = 'CLOSE', _("CLOSE")
+    REOPEN = 'REOPEN', _("REOPEN")
+
+
+class PaymentCycleClosure(HistoryModel):
+    """Closure state of one payment cycle; a closed cycle refuses user actions on its payments."""
+    payment_cycle = models.OneToOneField('payment_cycle.PaymentCycle', on_delete=models.DO_NOTHING,
+                                         related_name='tasaf_closure')
+    status = models.CharField(max_length=20, choices=CycleClosureStatus.choices, default=CycleClosureStatus.OPEN)
+    pending_action = models.CharField(max_length=10, choices=CycleClosureAction.choices, null=True, blank=True)
+    closed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'tasaf_PaymentCycleClosure'
+
+    def __str__(self):
+        return f"Closure {self.payment_cycle_id} {self.status}"
+
+
+class CycleClosureEventKind(models.TextChoices):
+    CLOSE_REQUESTED = 'CLOSE_REQUESTED', _("CLOSE_REQUESTED")
+    CLOSED = 'CLOSED', _("CLOSED")
+    REOPEN_REQUESTED = 'REOPEN_REQUESTED', _("REOPEN_REQUESTED")
+    REOPENED = 'REOPENED', _("REOPENED")
+    RETURNED = 'RETURNED', _("RETURNED")
+    POST_CLOSURE = 'POST_CLOSURE', _("POST_CLOSURE")
+
+
+class CycleClosureEvent(models.Model):
+    closure = models.ForeignKey(PaymentCycleClosure, on_delete=models.CASCADE, related_name='events')
+    kind = models.CharField(max_length=20, choices=CycleClosureEventKind.choices)
+    at = models.DateTimeField(auto_now_add=True)
+    username = models.CharField(max_length=255, blank=True, default='')
+    note = models.TextField(blank=True, default='')
+    detail = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        db_table = 'tasaf_CycleClosureEvent'
+        indexes = [models.Index(fields=['closure', 'at'], name='tasaf_closure_event_idx')]
+
+
+class PaaReviewStatus(models.TextChoices):
+    PENDING = 'PENDING', _("PENDING")
+    CONFIRMED = 'CONFIRMED', _("CONFIRMED")
+    CONFIRMED_WITH_EXCLUSIONS = 'CONFIRMED_WITH_EXCLUSIONS', _("CONFIRMED_WITH_EXCLUSIONS")
+    OVERRIDDEN = 'OVERRIDDEN', _("OVERRIDDEN")
+
+
+PAA_RELEASED = (PaaReviewStatus.CONFIRMED, PaaReviewStatus.CONFIRMED_WITH_EXCLUSIONS, PaaReviewStatus.OVERRIDDEN)
+
+
+class PaaDistrictReview(HistoryModel):
+    """A district's confirmation of its payees for one payment cycle (SRS FR-011)."""
+    payment_cycle = models.ForeignKey('payment_cycle.PaymentCycle', on_delete=models.DO_NOTHING,
+                                      related_name='paa_reviews')
+    district = models.ForeignKey('location.Location', on_delete=models.DO_NOTHING, related_name='paa_reviews')
+    status = models.CharField(max_length=30, choices=PaaReviewStatus.choices, default=PaaReviewStatus.PENDING)
+    deadline = models.DateField()
+    decided_at = models.DateTimeField(null=True, blank=True)
+    decided_by = models.CharField(max_length=255, blank=True, default='')
+    note = models.TextField(blank=True, default='')
+
+    class Meta:
+        db_table = 'tasaf_PaaDistrictReview'
+        constraints = [models.UniqueConstraint(fields=['payment_cycle', 'district'], name='tasaf_paa_review_unique')]
+
+
+class PaaReviewExclusion(HistoryModel):
+    review = models.ForeignKey(PaaDistrictReview, on_delete=models.DO_NOTHING, related_name='exclusions')
+    group_beneficiary = models.ForeignKey('social_protection.GroupBeneficiary', on_delete=models.DO_NOTHING,
+                                          related_name='paa_exclusions')
+    reason = models.TextField()
+
+    class Meta:
+        db_table = 'tasaf_PaaReviewExclusion'
+
+
 class Paylist(HistoryBusinessModel):
     """Dispatch batch sent to MUSE; one payroll may give several (BANK and MNO, split by size)."""
     payroll = models.ForeignKey(

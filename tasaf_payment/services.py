@@ -446,6 +446,13 @@ class PreAuditService:
         return reasons
 
 
+def _closed_cycle_refusal(payment_cycle_id):
+    from tasaf_payment.closure import is_closed
+    if is_closed(payment_cycle_id):
+        return {'success': False, 'error': _("tasaf_payment.error.cycle_closed")}
+    return None
+
+
 class PaylistService:
     """Generate, approve, and submit paylists to MUSE via GovESB."""
 
@@ -475,13 +482,17 @@ class PaylistService:
         """Return an error string if the payroll may not be disbursed, else None."""
         from payroll.models import Payroll
 
-        status = (
+        from tasaf_payment.closure import is_closed
+
+        status, payment_cycle_id = (
             Payroll.objects.filter(id=payroll_id, is_deleted=False)
-            .values_list('status', flat=True)
+            .values_list('status', 'payment_cycle_id')
             .first()
-        )
+        ) or (None, None)
         if status is None:
             return _("tasaf_payment.error.payroll_not_found")
+        if is_closed(payment_cycle_id):
+            return _("tasaf_payment.error.cycle_closed")
         if status not in self.ALLOWED_PAYROLL_STATUSES:
             logger.info("PaylistService: payroll %s is %s, not approved for payment",
                         payroll_id, status)
@@ -619,7 +630,8 @@ class PaylistService:
 
             with transaction.atomic():
                 # One generation per payroll at a time, so two runs cannot both pass the check below.
-                Payroll.objects.select_for_update().filter(id=payroll_id).first()
+                locked = (Payroll.objects.select_for_update(of=('self',)).filter(id=payroll_id)
+                          .select_related('payment_cycle').first())
                 accepted = BenefitConsumption.objects.filter(
                     id__in=benefit_ids,
                     status=BenefitConsumptionStatus.ACCEPTED,
@@ -632,10 +644,15 @@ class PaylistService:
                 if not benefits:
                     return {'success': False, 'error': _("tasaf_payment.error.benefits_already_on_paylists")}
 
-                taken = set()
+                from tasaf_payment.paa import ensure_reviews, hold_back
+                cycle = getattr(locked, 'payment_cycle', None)
+                ensure_reviews(cycle)
+                taken, held_by_paa = set(), 0
                 for fsp_type, stored_type in fsp_targets:
                     pairs = [p for p in only_fsp(payable_pairs(benefits, fsp_type), fsp_code) if p[0].id not in taken]
                     taken.update(b.id for b, _ in pairs)
+                    pairs, held = hold_back(cycle, pairs)
+                    held_by_paa += held
                     if not pairs:
                         continue
                     # Re-sends are made only from the Unapplied page.
@@ -702,6 +719,8 @@ class PaylistService:
                                 })
 
                 if not created:
+                    if held_by_paa:
+                        return {'success': False, 'error': _("tasaf_payment.error.paa_all_held")}
                     return {'success': False, 'error': _("tasaf_payment.error.no_eligible_accounts")}
                 if disbursement is not None:
                     from tasaf_payment.disbursement import DisbursementService
@@ -730,6 +749,7 @@ class PaylistService:
                 'disbursement_id': str(disbursement.id) if disbursement else None,
                 'disbursement_code': disbursement.code if disbursement else None,
                 'skipped_on_paylist': skipped_on_paylist,
+                'held_by_paa_review': held_by_paa,
             }
 
         except Exception as exc:
@@ -798,7 +818,12 @@ class PaylistService:
         charges_on = bool(TasafPaymentConfig.apply_withdrawal_charges)
         profiles = {p.fsp_code: p for p in FspProfile.objects.filter(is_deleted=False)}
         codes, fsp_codes, paired, taken = {}, set(), set(), set()
-        excluded = {'ALREADY_ON_PAYLIST': accepted_count - len(benefits), 'OTHER_FSP': 0, 'UNAPPLIED_RESEND': 0}
+        excluded = {'ALREADY_ON_PAYLIST': accepted_count - len(benefits), 'OTHER_FSP': 0, 'UNAPPLIED_RESEND': 0,
+                    'PAA_REVIEW': 0}
+        from payroll.models import Payroll
+        from tasaf_payment.paa import hold_back
+        cycle = getattr(Payroll.objects.filter(id=payroll_id).select_related('payment_cycle').first(),
+                        'payment_cycle', None)
         channels, per_fsp, warnings = [], {}, []
         net_total = gross_total = 0
         included = 0
@@ -809,13 +834,15 @@ class PaylistService:
             fsp_codes.update(fsp_code_of(a.fsp_name, codes) for _, a in all_pairs)
             pairs = only_fsp(all_pairs, fsp_code, codes)
             taken.update(b.id for b, _ in pairs)
+            pairs, held = hold_back(cycle, pairs)
+            excluded['PAA_REVIEW'] += held
             resends = 0
             if destination == PaymentDestination.MUSE:
                 from tasaf_payment.unapplied import provider_changed, resend_origins
                 origins = resend_origins([b.id for b, _ in pairs])
                 kept = [(b, a) for b, a in pairs if b.id not in origins or provider_changed(origins[b.id], a)]
                 resends, pairs = len(pairs) - len(kept), kept
-            excluded['OTHER_FSP'] += len(all_pairs) - len(pairs) - resends
+            excluded['OTHER_FSP'] += len(all_pairs) - len(pairs) - resends - held
             excluded['UNAPPLIED_RESEND'] += resends
 
             rows, no_band = {}, {}
@@ -932,7 +959,7 @@ class PaylistService:
                 logger.info("PaylistService.approve: paylist %s is %s", paylist_uuid, paylist.status)
                 return {'success': False,
                         'error': _("tasaf_payment.error.paylist_not_pending_approval")}
-            refusal = _wrong_type_refusal(paylist)
+            refusal = _wrong_type_refusal(paylist) or _closed_cycle_refusal(paylist.payment_cycle_id)
             if refusal:
                 return refusal
             if paylist.disbursement_id:
@@ -967,7 +994,9 @@ class PaylistService:
     @check_authentication
     def submit(self, paylist_uuid: str) -> dict:
         """Queue the send on the worker; a big paylist outlasts the web request."""
-        refusal = _breakdown_refusal(paylist_uuid) or _claim_submit(paylist_uuid, self.user)
+        refusal = (_closed_cycle_refusal(Paylist.objects.filter(uuid=paylist_uuid).values_list(
+            'payment_cycle_id', flat=True).first())
+                   or _breakdown_refusal(paylist_uuid) or _claim_submit(paylist_uuid, self.user))
         if refusal:
             return refusal
         try:

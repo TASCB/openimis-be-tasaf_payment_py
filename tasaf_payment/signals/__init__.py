@@ -154,6 +154,19 @@ def bind_service_signals():
         bind_type=ServiceSignalBindType.BEFORE,
     )
 
+    def check_cycle_open(**kwargs):
+        from tasaf_payment.closure import CycleClosedError, require_open
+        try:
+            obj_data = kwargs.get('data', [[], {}])[0][0]
+        except (IndexError, TypeError, KeyError):
+            return
+        try:
+            require_open(obj_data.get('payment_cycle_id'))
+        except CycleClosedError as exc:
+            raise ValidationError(str(exc))
+
+    bind_service_signal('payroll_service.create', check_cycle_open, bind_type=ServiceSignalBindType.BEFORE)
+
     try:
         from tasaf_payment.approval_adapter import PaylistApprovalAdapter
         from tasaf_payment.muse.setup import on_approval_finalized as on_muse_change_finalized
@@ -179,5 +192,10 @@ def bind_service_signals():
             on_returned_for_correction,
             bind_type=ServiceSignalBindType.AFTER,
         )
+        from tasaf_payment import closure
+        bind_service_signal('approval_service.finalized', closure.on_approval_finalized,
+                            bind_type=ServiceSignalBindType.AFTER)
+        bind_service_signal('approval_service.return_for_correction', closure.on_returned_for_correction,
+                            bind_type=ServiceSignalBindType.AFTER)
     except Exception as exc:
         logger.warning("tasaf_payment: approval-engine binding skipped (%s)", exc)

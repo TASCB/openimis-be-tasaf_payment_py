@@ -3,7 +3,9 @@ from datetime import datetime, timezone
 
 from django.db import transaction
 from django.db.models import Count, Exists, OuterRef, Q, Sum, Value
+from django.utils.translation import gettext
 
+from tasaf_payment.closure import is_closed
 from tasaf_payment.models import (
     UNAPPLIED_ACTION_KEY, PaylistItem, PaylistItemStatus, PreAuditStatus, UnappliedAction, VerificationStatus,
     awaiting_action, returned_for_repayment, returned_unapplied,
@@ -192,6 +194,8 @@ def decide_unapplied(user, item_uuid, action, note=None, batch=None):
                 .filter(uuid=item_uuid, is_deleted=False).first())
         if item is None:
             raise UnappliedDecisionError("Payment not found")
+        if is_closed(item.paylist.payment_cycle_id):
+            raise UnappliedDecisionError(gettext("tasaf_payment.error.cycle_closed"))
         if not PaylistItem.objects.filter(awaiting_action(), id=item.id).exists():
             raise UnappliedDecisionError("This payment is not waiting for a decision")
         account = item.payment_account

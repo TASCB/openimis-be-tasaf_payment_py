@@ -9,10 +9,12 @@ from tasaf_payment.services import PaylistService
 
 class PaylistApproveGuardTest(SimpleTestCase):
     def approve(self, request):
-        paylist = SimpleNamespace(status=PaylistStatus.PENDING_APPROVAL, disbursement_id=None, save=mock.Mock())
+        paylist = SimpleNamespace(status=PaylistStatus.PENDING_APPROVAL, disbursement_id=None, payment_cycle_id=None,
+                                  save=mock.Mock())
         service = PaylistService(SimpleNamespace(username='approver'))
         with mock.patch('tasaf_payment.services.Paylist.objects.get', return_value=paylist), \
                 mock.patch('tasaf_payment.services._wrong_type_refusal', return_value=None), \
+                mock.patch('tasaf_payment.services._closed_cycle_refusal', return_value=None), \
                 mock.patch('tasaf_payment.services.open_approval_request', return_value=request):
             return service.approve('00000000-0000-0000-0000-000000000001'), paylist
 

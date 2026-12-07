@@ -74,19 +74,49 @@ def uncollected_by_beneficiary(payment_cycle, benefit_plan_id, payroll=None):
         row['amount'] += amount
         row['from'].append({'item': str(item.uuid), 'paylist': item.paylist.muse_batch_reference,
                             'cycle': previous.code, 'amount': float(amount)})
+    _add_held_by_paa(carry, previous, benefit_plan_id, payroll)
     return dict(carry)
+
+
+def _add_held_by_paa(carry, previous, benefit_plan_id, payroll):
+    """Payees the PAA district review kept out of the previous window: their benefit moves forward."""
+    from payroll.models import BenefitConsumption
+    from tasaf_payment.paa import held_benefits
+
+    held = held_benefits(previous, benefit_plan_id)
+    if not held:
+        return
+    benefits = list(BenefitConsumption.objects.filter(id__in=held))
+    targets = {(b.json_ext or {}).get(CARRIED_KEY, {}).get('payroll') for b in benefits} - {None}
+    live = _live_payroll_ids(targets) - ({str(payroll.id)} if payroll else set())
+    for benefit in benefits:
+        if (benefit.json_ext or {}).get(CARRIED_KEY, {}).get('payroll') in live:
+            continue
+        amount = own_entitlement(benefit)
+        if amount <= 0:
+            continue
+        row = carry[held[benefit.id]]
+        row['amount'] += amount
+        row['from'].append({'benefit': str(benefit.id), 'reason': 'PAA_REVIEW', 'cycle': previous.code,
+                            'amount': float(amount)})
 
 
 def mark_carried(carried, payroll, payment_cycle):
     """Stamp each carried payment, so its old benefit is never paid as well."""
+    from payroll.models import BenefitConsumption
     from tasaf_payment.models import PaylistItem
 
-    uuids = [row['item'] for entry in carried for row in entry['from']]
+    rows = [row for entry in carried for row in entry['from']]
+    uuids = [row['item'] for row in rows if 'item' in row]
+    benefit_ids = [row['benefit'] for row in rows if 'benefit' in row]
     stamp = {'payroll': str(payroll.id) if payroll else None,
              'cycle': getattr(payment_cycle, 'code', None), 'at': datetime.now(tz=timezone.utc).isoformat()}
     for item in PaylistItem.objects.filter(uuid__in=uuids):
         PaylistItem.objects.filter(id=item.id).update(json_ext={**(item.json_ext or {}), CARRIED_KEY: stamp})
-    return len(uuids)
+    for benefit in BenefitConsumption.objects.filter(id__in=benefit_ids):
+        BenefitConsumption.objects.filter(id=benefit.id).update(
+            json_ext={**(benefit.json_ext or {}), CARRIED_KEY: stamp})
+    return len(rows)
 
 
 def carried_q(prefix=''):
