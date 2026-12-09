@@ -433,29 +433,43 @@ def paylist_pdf_rows(paylist, items_q=None):
 PDF_DEDUCTION_KEYS = ('education_penalty', 'health_penalty', 'overpayment')
 
 
-def paylist_pdf_breakdown(paylist, items_q=None):
-    payments, deductions = defaultdict(Decimal), defaultdict(Decimal)
-    gross = charges = Decimal('0')
-    rows = (paylist.items.filter(items_q or Q(), is_deleted=False).exclude(status=PaylistItemStatus.WITHDRAWN)
-            .values_list('amount', 'charge_amount', 'benefit_consumption__json_ext'))
-    for amount, charge, ext in rows:
-        gross += as_decimal(amount)
-        charges += as_decimal(charge)
-        breakdown = (ext or {}).get('pct_breakdown') or {}
-        for key, value in breakdown.items():
-            if key in PDF_DEDUCTION_KEYS or key.endswith('_penalty'):
-                deductions[key] += as_decimal(value)
-            elif key.endswith('_amount') and key != 'household_cap_amount':
-                payments[key] += as_decimal(value)
-        if breakdown:
-            deductions['household_cap'] += (as_decimal(breakdown.get('raw_total'))
-                                            - as_decimal(breakdown.get('capped_total')))
-    payments['withdrawal_charge'] += charges
+def _add_breakdown(payments, deductions, amount, charge, ext):
+    breakdown = (ext or {}).get('pct_breakdown') or {}
+    for key, value in breakdown.items():
+        if key in PDF_DEDUCTION_KEYS or key.endswith('_penalty'):
+            deductions[key] += as_decimal(value)
+        elif key.endswith('_amount') and key != 'household_cap_amount':
+            payments[key] += as_decimal(value)
+    if breakdown:
+        deductions['household_cap'] += (as_decimal(breakdown.get('raw_total'))
+                                        - as_decimal(breakdown.get('capped_total')))
+    payments['withdrawal_charge'] += as_decimal(charge)
+
+
+def _balance(payments, deductions, gross):
     difference = gross - (sum(payments.values()) - sum(deductions.values()))
     if difference > 0:
         payments['other'] += difference
     elif difference < 0:
         deductions['other'] -= difference
+
+
+def item_breakdown(amount, charge, ext):
+    payments, deductions = defaultdict(Decimal), defaultdict(Decimal)
+    _add_breakdown(payments, deductions, amount, charge, ext)
+    _balance(payments, deductions, as_decimal(amount))
+    return payments, deductions
+
+
+def paylist_pdf_breakdown(paylist, items_q=None):
+    payments, deductions = defaultdict(Decimal), defaultdict(Decimal)
+    gross = Decimal('0')
+    rows = (paylist.items.filter(items_q or Q(), is_deleted=False).exclude(status=PaylistItemStatus.WITHDRAWN)
+            .values_list('amount', 'charge_amount', 'benefit_consumption__json_ext'))
+    for amount, charge, ext in rows:
+        gross += as_decimal(amount)
+        _add_breakdown(payments, deductions, amount, charge, ext)
+    _balance(payments, deductions, gross)
 
     def listed(side):
         return [{'key': key, 'amount': float(value)} for key, value in side.items() if value]

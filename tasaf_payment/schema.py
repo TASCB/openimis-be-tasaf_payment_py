@@ -428,6 +428,22 @@ class Query(graphene.ObjectType):
                                   date_from=graphene.Date(), date_to=graphene.Date(), search=graphene.String(),
                                   page=graphene.Int(), page_size=graphene.Int(), export=graphene.Boolean(),
                                   description="Audit reports for auditors: one page of rows, or CSV with export")
+    payment_generation_summary = graphene.Field(
+        graphene.JSONString, level=graphene.String(), payment_cycle_id=graphene.UUID(),
+        destination=graphene.String(), date_from=graphene.Date(), date_to=graphene.Date(),
+        location_uuid=graphene.UUID(), export=graphene.Boolean(),
+        description="RPT-01: generated payees and amounts per region, PAA, ward or village; CSV with export")
+    payment_list_report = graphene.Field(
+        graphene.JSONString, payment_cycle_id=graphene.UUID(), destination=graphene.String(),
+        date_from=graphene.Date(), date_to=graphene.Date(), location_uuid=graphene.UUID(),
+        search=graphene.String(), status=graphene.String(), page=graphene.Int(), page_size=graphene.Int(),
+        export=graphene.Boolean(),
+        description="RPT-02: payees with their itemised payment; one page of rows, or CSV with export")
+    payment_slip_report_rows = graphene.Field(
+        graphene.JSONString, payment_cycle_id=graphene.UUID(), destination=graphene.String(),
+        date_from=graphene.Date(), date_to=graphene.Date(), location_uuid=graphene.UUID(),
+        search=graphene.String(), status=graphene.String(),
+        description="RPT-02: one itemised slip row per payee for the slip PDF")
     paa_review_cycles = graphene.Field(graphene.JSONString, description="Recent payment cycles under PAA review")
     paa_reviews = graphene.Field(graphene.JSONString, payment_cycle_id=graphene.UUID(required=True),
                                  description="PAA district reviews of one payment cycle in the user's districts")
@@ -1015,6 +1031,33 @@ class Query(graphene.ObjectType):
                 return {'csv': report_csv(info.context.user, kind, date_from, date_to, search)}
             return report_page(info.context.user, kind, date_from, date_to, search, page, page_size)
         except AuditReportError as exc:
+            raise ValueError(_(str(exc)))
+
+    def resolve_payment_generation_summary(self, info, level='region', export=False, **filters):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_reports_perms)
+        from tasaf_payment.area_reports import AreaReportError, generation_summary, generation_summary_csv
+        try:
+            if export:
+                return {'csv': generation_summary_csv(info.context.user, level, **filters)}
+            return generation_summary(info.context.user, level, **filters)
+        except AreaReportError as exc:
+            raise ValueError(_(str(exc)))
+
+    def resolve_payment_list_report(self, info, export=False, **filters):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_reports_perms)
+        from tasaf_payment.area_reports import payment_list, payment_list_csv
+        if export:
+            filters.pop('page', None)
+            filters.pop('page_size', None)
+            return {'csv': payment_list_csv(info.context.user, **filters)}
+        return payment_list(info.context.user, **filters)
+
+    def resolve_payment_slip_report_rows(self, info, **filters):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_reports_perms)
+        from tasaf_payment.area_reports import AreaReportError, slip_rows
+        try:
+            return slip_rows(info.context.user, **filters)
+        except AreaReportError as exc:
             raise ValueError(_(str(exc)))
 
     def resolve_paa_review_cycles(self, info, **kwargs):
