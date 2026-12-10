@@ -29,7 +29,7 @@ class SentReturnedDbTest(TestCase):
         self.paylist = item.paylist
 
     def _row(self):
-        rows, _ = sent_returned.paylists(self.user)
+        rows, _ = sent_returned.paylists(self.user, page_size=None)
         return next(r for r in rows if r['uuid'] == str(self.paylist.id))
 
     def _sent(self, count, amount, status='SUCCESS'):
@@ -37,7 +37,7 @@ class SentReturnedDbTest(TestCase):
                                 paylist_uuid=str(self.paylist.id).upper(), item_count=count, amount=amount)
 
     def test_each_paylist_balances(self):
-        rows, totals = sent_returned.paylists(self.user)
+        rows, totals = sent_returned.paylists(self.user, page_size=None)
         for row in rows:
             self.assertEqual(row['sent'], row['paid'] + row['returned'] + row['not_reported'], row['paylist'])
         self.assertEqual(totals['sent'], sum(r['sent'] for r in rows))
@@ -53,14 +53,26 @@ class SentReturnedDbTest(TestCase):
         row = self._row()
         self._sent(row['sent'], row['sent_amount'] + 1)
         self.assertIs(self._row()['matches'], False)
-        self.assertGreaterEqual(sent_returned.paylists(self.user)[1]['mismatched'], 1)
+        self.assertGreaterEqual(sent_returned.paylists(self.user, page_size=None)[1]['mismatched'], 1)
 
     def test_a_district_user_is_not_compared_with_the_whole_batch(self):
         row = self._row()
         self._sent(row['sent'] + 5, row['sent_amount'])
         with mock.patch('tasaf_payment.sent_returned.location_q', return_value=Q()):
-            rows, _ = sent_returned.paylists(self.user)
+            rows, _ = sent_returned.paylists(self.user, page_size=None)
         self.assertIsNone(next(r for r in rows if r['uuid'] == row['uuid'])['matches'])
+
+    def test_pages_join_up_to_the_full_list_and_the_flag_counts_every_page(self):
+        everything, totals = sent_returned.paylists(self.user, page_size=None)
+        paged = [row for page in range(len(everything))
+                 for row in sent_returned.paylists(self.user, page=page, page_size=1)[0]]
+        self.assertEqual([r['uuid'] for r in paged], [r['uuid'] for r in everything])
+        self.assertEqual(totals['paylists'], len(everything))
+        last = everything[-1]
+        self.log.objects.create(transaction_type='BULK_PAYMENT', direction='OUT', status='SUCCESS',
+                                paylist_uuid=last['uuid'], item_count=last['sent'] + 1, amount=last['sent_amount'])
+        rows, totals = sent_returned.paylists(self.user, page=0, page_size=1)
+        self.assertEqual((len(rows), totals['mismatched']), (1, 1))
 
     def test_a_reply_that_matches_nothing_is_listed(self):
         self.log.objects.create(

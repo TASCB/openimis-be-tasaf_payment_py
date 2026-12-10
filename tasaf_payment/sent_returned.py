@@ -4,6 +4,8 @@ import csv
 import io
 import json
 
+from django.db.models import Count, Sum
+
 from tasaf_payment.area_reports import as_number, csv_cell, sent_items, sent_measures
 from tasaf_payment.scope import ITEM_HOUSEHOLD_LOCATION, location_q
 
@@ -34,19 +36,35 @@ def _messages(paylist_ids):
     return found
 
 
-def paylists(user, **filters):
+def _matches(sent, amount, message, whole_batches):
+    if not (message and whole_batches):
+        return None
+    return message['item_count'] == sent and round(as_number(message['amount']), 2) == round(as_number(amount), 2)
+
+
+def _page(page, page_size):
+    if page_size is None:
+        return 0, None
+    page_size = max(1, min(int(page_size or 25), MAX_PAGE_SIZE))
+    start = max(0, int(page or 0)) * page_size
+    return start, start + page_size
+
+
+def paylists(user, page=0, page_size=25, **filters):
     measures = sent_measures()
     qs = sent_items(user, **filters)
-    rows = list(qs.values('paylist_id', 'paylist__muse_batch_reference', 'paylist__payroll__name',
-                          'paylist__destination', 'paylist__status', 'paylist__submitted_at')
-                .annotate(**measures).order_by('-paylist__submitted_at', 'paylist__muse_batch_reference'))
-    messages = _messages([r['paylist_id'] for r in rows])
     # A district user sees part of each batch, so the message total cannot match it.
     whole_batches = location_q(user, ITEM_HOUSEHOLD_LOCATION) is None
+    start, end = _page(page, page_size)
+    rows = list(qs.values('paylist_id', 'paylist__muse_batch_reference', 'paylist__payroll__name',
+                          'paylist__destination', 'paylist__status', 'paylist__submitted_at')
+                .annotate(**measures)
+                .order_by('-paylist__submitted_at', 'paylist__muse_batch_reference', 'paylist_id')[start:end])
+    messages = _messages([r['paylist_id'] for r in rows])
     out = []
     for row in rows:
         message = messages.get(str(row['paylist_id']).lower())
-        item = {
+        out.append({
             'uuid': str(row['paylist_id']),
             'paylist': row['paylist__muse_batch_reference'] or '',
             'payroll': row['paylist__payroll__name'] or '',
@@ -56,13 +74,14 @@ def paylists(user, **filters):
             **{key: as_number(row[key]) for key in measures},
             'message_count': message['item_count'] if message else None,
             'message_amount': as_number(message['amount']) if message and message['amount'] is not None else None,
-        }
-        item['matches'] = (None if not (message and whole_batches) else
-                           item['message_count'] == item['sent']
-                           and round(item['message_amount'] or 0, 2) == round(item['sent_amount'], 2))
-        out.append(item)
+            'matches': _matches(row['sent'], row['sent_amount'], message, whole_batches),
+        })
     totals = {key: as_number(value) for key, value in qs.aggregate(**measures).items()}
-    totals['mismatched'] = sum(1 for r in out if r['matches'] is False)
+    sums = list(qs.values('paylist_id').annotate(n=Count('id'), amount=Sum('amount')))
+    messages = _messages([r['paylist_id'] for r in sums]) if whole_batches else {}
+    totals['paylists'] = len(sums)
+    totals['mismatched'] = sum(1 for r in sums if _matches(
+        r['n'], r['amount'], messages.get(str(r['paylist_id']).lower()), whole_batches) is False)
     return out, totals
 
 
@@ -111,17 +130,16 @@ def replies(user, page=0, page_size=25, **filters):
     if location_q(user, ITEM_HOUSEHOLD_LOCATION) is not None:
         return {'visible': False, 'rows': [], 'total': 0}
     qs = _reply_logs(user, **filters)
-    page_size = max(1, min(int(page_size or 25), MAX_PAGE_SIZE))
-    start = max(0, int(page or 0)) * page_size
+    start, end = _page(page, page_size)
     return {'visible': True, 'columns': REPLY_COLUMNS, 'total': qs.count(),
             'no_match': qs.filter(paylist_uuid='').count(),
-            'rows': [_reply_row(log) for log in qs.values(*REPLY_FIELDS)[start:start + page_size]]}
+            'rows': [_reply_row(log) for log in qs.values(*REPLY_FIELDS)[start:end]]}
 
 
-def report(user, page=0, page_size=25, **filters):
-    rows, totals = paylists(user, **filters)
+def report(user, page=0, page_size=25, replies_page=0, replies_page_size=25, **filters):
+    rows, totals = paylists(user, page, page_size, **filters)
     return {'columns': PAYLIST_COLUMNS, 'rows': rows, 'totals': totals,
-            'replies': replies(user, page, page_size, **filters)}
+            'replies': replies(user, replies_page, replies_page_size, **filters)}
 
 
 def report_csv(user, part='paylists', **filters):
@@ -136,7 +154,7 @@ def report_csv(user, part='paylists', **filters):
                 row = _reply_row(log)
                 writer.writerow([csv_cell(row[c]) for c in REPLY_COLUMNS])
         return out.getvalue()
-    rows, totals = paylists(user, **filters)
+    rows, totals = paylists(user, page_size=None, **filters)
     writer.writerow(PAYLIST_COLUMNS)
     for row in rows:
         writer.writerow([csv_cell('' if row[c] is None else row[c]) for c in PAYLIST_COLUMNS])

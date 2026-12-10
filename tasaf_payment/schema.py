@@ -441,7 +441,8 @@ class Query(graphene.ObjectType):
     payment_sent_returned = graphene.Field(
         graphene.JSONString, payment_cycle_id=graphene.UUID(), destination=graphene.String(),
         date_from=graphene.Date(), date_to=graphene.Date(), location_uuid=graphene.UUID(),
-        page=graphene.Int(), page_size=graphene.Int(), export=graphene.String(),
+        page=graphene.Int(), page_size=graphene.Int(), replies_page=graphene.Int(),
+        replies_page_size=graphene.Int(), export=graphene.String(),
         description="FR-024: what each paylist sent next to what MUSE reported, and the MUSE replies that "
                     "matched no payment; export 'paylists' or 'replies' for CSV")
     payment_list_report = graphene.Field(
@@ -1064,13 +1065,14 @@ class Query(graphene.ObjectType):
         except AreaReportError as exc:
             raise ValueError(_(str(exc)))
 
-    def resolve_payment_sent_returned(self, info, export=None, page=0, page_size=25, **filters):
+    def resolve_payment_sent_returned(self, info, export=None, page=0, page_size=25, replies_page=0,
+                                      replies_page_size=25, **filters):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_reports_perms)
         from tasaf_payment.sent_returned import report, report_csv
         if export:
             return {'csv': report_csv(info.context.user, 'replies' if export == 'replies' else 'paylists',
                                       **filters)}
-        return report(info.context.user, page, page_size, **filters)
+        return report(info.context.user, page, page_size, replies_page, replies_page_size, **filters)
 
     def resolve_payment_list_report(self, info, export=False, **filters):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_reports_perms)
