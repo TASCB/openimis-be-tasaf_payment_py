@@ -433,6 +433,17 @@ class Query(graphene.ObjectType):
         destination=graphene.String(), date_from=graphene.Date(), date_to=graphene.Date(),
         location_uuid=graphene.UUID(), export=graphene.Boolean(),
         description="RPT-01: generated payees and amounts per region, PAA, ward or village; CSV with export")
+    payment_reconciliation_by_area = graphene.Field(
+        graphene.JSONString, level=graphene.String(), payment_cycle_id=graphene.UUID(),
+        destination=graphene.String(), date_from=graphene.Date(), date_to=graphene.Date(),
+        location_uuid=graphene.UUID(), export=graphene.Boolean(),
+        description="FR-027: sent, paid, returned and not reported per region, PAA, ward or village")
+    payment_sent_returned = graphene.Field(
+        graphene.JSONString, payment_cycle_id=graphene.UUID(), destination=graphene.String(),
+        date_from=graphene.Date(), date_to=graphene.Date(), location_uuid=graphene.UUID(),
+        page=graphene.Int(), page_size=graphene.Int(), export=graphene.String(),
+        description="FR-024: what each paylist sent next to what MUSE reported, and the MUSE replies that "
+                    "matched no payment; export 'paylists' or 'replies' for CSV")
     payment_list_report = graphene.Field(
         graphene.JSONString, payment_cycle_id=graphene.UUID(), destination=graphene.String(),
         date_from=graphene.Date(), date_to=graphene.Date(), location_uuid=graphene.UUID(),
@@ -1042,6 +1053,24 @@ class Query(graphene.ObjectType):
             return generation_summary(info.context.user, level, **filters)
         except AreaReportError as exc:
             raise ValueError(_(str(exc)))
+
+    def resolve_payment_reconciliation_by_area(self, info, level='region', export=False, **filters):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_reports_perms)
+        from tasaf_payment.area_reports import AreaReportError, reconciliation_summary, reconciliation_summary_csv
+        try:
+            if export:
+                return {'csv': reconciliation_summary_csv(info.context.user, level, **filters)}
+            return reconciliation_summary(info.context.user, level, **filters)
+        except AreaReportError as exc:
+            raise ValueError(_(str(exc)))
+
+    def resolve_payment_sent_returned(self, info, export=None, page=0, page_size=25, **filters):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_reports_perms)
+        from tasaf_payment.sent_returned import report, report_csv
+        if export:
+            return {'csv': report_csv(info.context.user, 'replies' if export == 'replies' else 'paylists',
+                                      **filters)}
+        return report(info.context.user, page, page_size, **filters)
 
     def resolve_payment_list_report(self, info, export=False, **filters):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_reports_perms)

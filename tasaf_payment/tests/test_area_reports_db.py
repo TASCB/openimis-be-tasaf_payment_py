@@ -98,10 +98,10 @@ class AreaReportsDbTest(TestCase):
         self.assertTrue(all(r['status'] != 'WITHDRAWN' and r['payCode'] for r in rows))
 
     def test_csv_cells_cannot_start_a_formula(self):
-        self.assertEqual(area_reports._cell('=HYPERLINK("x")'), '\'=HYPERLINK("x")')
-        self.assertEqual(area_reports._cell('-5'), "'-5")
-        self.assertEqual(area_reports._cell(-5.0), -5.0)
-        self.assertEqual(area_reports._cell('Arusha'), 'Arusha')
+        self.assertEqual(area_reports.csv_cell('=HYPERLINK("x")'), '\'=HYPERLINK("x")')
+        self.assertEqual(area_reports.csv_cell('-5'), "'-5")
+        self.assertEqual(area_reports.csv_cell(-5.0), -5.0)
+        self.assertEqual(area_reports.csv_cell('Arusha'), 'Arusha')
 
     def test_page_size_is_capped(self):
         self.assertLessEqual(len(payment_list(self.user, page_size=10000)['rows']), area_reports.MAX_PAGE_SIZE)
@@ -121,3 +121,35 @@ class AreaReportsDbTest(TestCase):
     def test_status_filters_the_list(self):
         listed = payment_list(self.user, status='PROCESSED', page_size=100)
         self.assertTrue(all(r['status'] == 'PROCESSED' for r in listed['rows']))
+
+
+class ReconciliationByAreaDbTest(TestCase):
+
+    def setUp(self):
+        self.user = _user('tz_auditor')
+        if not self.user:
+            self.skipTest('needs the tz_auditor user')
+        sees_all = mock.patch('tasaf_payment.area_reports.location_q', return_value=None)
+        sees_all.start()
+        self.addCleanup(sees_all.stop)
+        if not area_reports.sent_items(self.user).exists():
+            self.skipTest('no sent paylist items on this database')
+
+    def test_every_level_adds_up_and_each_area_balances(self):
+        from tasaf_payment.area_reports import reconciliation_summary
+        totals = reconciliation_summary(self.user, 'region')['totals']
+        self.assertEqual(totals['sent'], totals['paid'] + totals['returned'] + totals['not_reported'])
+        for level in LEVELS:
+            report = reconciliation_summary(self.user, level)
+            self.assertEqual(report['totals'], totals, level)
+            for row in report['rows']:
+                self.assertEqual(row['sent'], row['paid'] + row['returned'] + row['not_reported'], row['area'])
+                self.assertEqual(row['returned'], row['repaid'] + row['muse_withdrawn'] + row['lapsed']
+                                 + row['held'] + row['unexplained'], row['area'])
+            for key in ('sent', 'returned', 'held', 'not_reported'):
+                self.assertEqual(sum(r[key] for r in report['rows']), totals[key], (level, key))
+
+    def test_the_csv_ends_with_the_total(self):
+        from tasaf_payment.area_reports import reconciliation_summary_csv
+        rows = list(csv.reader(io.StringIO(reconciliation_summary_csv(self.user, 'district'))))
+        self.assertEqual((rows[0][0], rows[-1][0]), ('district', 'TOTAL'))

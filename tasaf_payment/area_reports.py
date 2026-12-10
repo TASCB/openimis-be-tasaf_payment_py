@@ -79,11 +79,11 @@ def _breadcrumb(location_uuid):
     return chain
 
 
-def _cell(value):
+def csv_cell(value):
     return f"'{value}" if isinstance(value, str) and value[:1] in ('=', '+', '-', '@', '\t', '\r') else value
 
 
-def _number(value):
+def as_number(value):
     return float(value) if isinstance(value, Decimal) else (value or 0)
 
 
@@ -113,9 +113,9 @@ def generation_summary(user, level='region', **filters):
             'uuid': str(row[f'{path}__uuid']) if row[f'{path}__uuid'] else None,
             'area': row[f'{path}__name'] or '',
             'parent': (row[parent] or '') if parent else '',
-            **{key: _number(row[key]) for key in measures},
+            **{key: as_number(row[key]) for key in measures},
         })
-    totals = {key: _number(value) for key, value in qs.aggregate(**measures).items()}
+    totals = {key: as_number(value) for key, value in qs.aggregate(**measures).items()}
     return {'level': level, 'columns': SUMMARY_COLUMNS, 'rows': rows, 'totals': totals,
             'breadcrumb': _breadcrumb(filters.get('location_uuid'))}
 
@@ -126,7 +126,7 @@ def generation_summary_csv(user, level='region', **filters):
     writer = csv.writer(out)
     writer.writerow([level if c == 'area' else c for c in SUMMARY_COLUMNS])
     for row in report['rows']:
-        writer.writerow([_cell(row[c]) for c in SUMMARY_COLUMNS])
+        writer.writerow([csv_cell(row[c]) for c in SUMMARY_COLUMNS])
     writer.writerow(['TOTAL', ''] + [report['totals'][c] for c in SUMMARY_COLUMNS[2:]])
     return out.getvalue()
 
@@ -224,7 +224,7 @@ def payment_list_csv(user, status=None, **filters):
     writer = csv.writer(out)
     writer.writerow(LIST_COLUMNS + keys)
     for row in rows:
-        writer.writerow([_cell(row.get(c, '')) for c in LIST_COLUMNS + keys])
+        writer.writerow([csv_cell(row.get(c, '')) for c in LIST_COLUMNS + keys])
     return out.getvalue()
 
 
@@ -245,3 +245,72 @@ def slip_rows(user, status=None, **filters):
     if total > SLIP_LIMIT:
         raise AreaReportError(f'{total} payees: narrow the filter to at most {SLIP_LIMIT} slips')
     return _itemised(qs, _list_rows(user, list(qs.values(*ITEM_FIELDS))))
+
+
+# ── FR-027: reconciliation per area ────────────────────────────────────────
+
+RECONCILE_COLUMNS = ['area', 'parent', 'sent', 'sent_amount', 'paid', 'paid_amount', 'returned', 'returned_amount',
+                     'repaid', 'muse_withdrawn', 'lapsed', 'held', 'unexplained', 'not_reported',
+                     'not_reported_amount']
+RETURN_PARTS = (('repaid', 'REPAID'), ('muse_withdrawn', 'UNAPPLIED_WITHDRAWN'), ('lapsed', 'LAPSED'),
+                ('held', 'HELD'))
+
+
+def sent_items(user, **filters):
+    """Payees on paylists sent to MUSE, less those taken off before sending."""
+    return (_items(user, **filters).exclude(paylist__muse_msg_id__isnull=True).exclude(paylist__muse_msg_id='')
+            .exclude(WITHDRAWN))
+
+
+def sent_measures():
+    def by(status):
+        return Count('id', filter=Q(status=status)), Sum('amount', filter=Q(status=status))
+    paid, paid_amount = by(PaylistItemStatus.PROCESSED)
+    returned, returned_amount = by(PaylistItemStatus.UNAPPLIED)
+    not_reported, not_reported_amount = by(PaylistItemStatus.PENDING)
+    return {'sent': Count('id'), 'sent_amount': Sum('amount'), 'paid': paid, 'paid_amount': paid_amount,
+            'returned': returned, 'returned_amount': returned_amount,
+            'not_reported': not_reported, 'not_reported_amount': not_reported_amount}
+
+
+def reconciliation_summary(user, level='region', **filters):
+    from tasaf_payment.returned import resolution_q
+    if level not in LEVELS:
+        raise AreaReportError(f'Unknown level: {level}')
+    path = PATH[level]
+    qs = sent_items(user, **filters)
+    measures = sent_measures()
+    parent = f'{path}__parent__name' if level != 'region' else None
+    keys = [f'{path}__uuid', f'{path}__name'] + ([parent] if parent else [])
+    rows = {}
+    for row in qs.values(*keys).annotate(**measures).order_by(f'{path}__name'):
+        rows[row[f'{path}__uuid']] = {
+            'uuid': str(row[f'{path}__uuid']) if row[f'{path}__uuid'] else None,
+            'area': row[f'{path}__name'] or '',
+            'parent': (row[parent] or '') if parent else '',
+            **{key: as_number(row[key]) for key in measures},
+            **{key: 0 for key, _ in RETURN_PARTS},
+        }
+    totals = {key: as_number(value) for key, value in qs.aggregate(**measures).items()}
+    returned = qs.filter(status=PaylistItemStatus.UNAPPLIED)
+    for key, resolution in RETURN_PARTS:
+        part = returned.filter(resolution_q(resolution))
+        for row in part.values(f'{path}__uuid').annotate(n=Count('id')):
+            if row[f'{path}__uuid'] in rows:
+                rows[row[f'{path}__uuid']][key] = row['n']
+        totals[key] = part.count()
+    for row in [*rows.values(), totals]:
+        row['unexplained'] = row['returned'] - sum(row[key] for key, _ in RETURN_PARTS)
+    return {'level': level, 'columns': RECONCILE_COLUMNS, 'rows': list(rows.values()), 'totals': totals,
+            'breadcrumb': _breadcrumb(filters.get('location_uuid'))}
+
+
+def reconciliation_summary_csv(user, level='region', **filters):
+    report = reconciliation_summary(user, level, **filters)
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow([level if c == 'area' else c for c in RECONCILE_COLUMNS])
+    for row in report['rows']:
+        writer.writerow([csv_cell(row[c]) for c in RECONCILE_COLUMNS])
+    writer.writerow(['TOTAL', ''] + [report['totals'][c] for c in RECONCILE_COLUMNS[2:]])
+    return out.getvalue()
