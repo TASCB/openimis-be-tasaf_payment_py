@@ -149,6 +149,7 @@ DEFAULT_CONFIG = {
     "charges_require_approval": True,
 
     "paylist_max_batch_size": 50000,
+    "paylist_pdf_max_rows": 2000,
     "default_payment_destination": "MUSE",
     "paylist_async_threshold": 20000,
     "paa_review_from": None,
@@ -236,6 +237,7 @@ class TasafPaymentConfig(AppConfig):
     charges_require_approval = True
 
     paylist_max_batch_size = None
+    paylist_pdf_max_rows = 2000
     default_payment_destination = "MUSE"
     paylist_async_threshold = None
     paa_review_from = None

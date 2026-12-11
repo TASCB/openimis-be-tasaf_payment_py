@@ -54,3 +54,15 @@ class PaylistPdfRowsDbTest(TestCase):
         breakdown = paylist_pdf_breakdown(self.paylist)
         self.assert_adds_up(breakdown)
         self.assertIn('other', {row['key'] for row in breakdown['payments']})
+
+    def test_a_paylist_above_the_cap_has_no_pdf(self):
+        from unittest import mock
+        from tasaf_payment.apps import TasafPaymentConfig
+        from tasaf_payment.reports import PaylistPdfTooLarge
+        with mock.patch.object(TasafPaymentConfig, 'paylist_pdf_max_rows', 1):
+            with self.assertRaises(PaylistPdfTooLarge):
+                paylist_pdf_rows(self.paylist)
+            with self.assertRaises(PaylistPdfTooLarge):
+                paylist_pdf_breakdown(self.paylist)
+        with mock.patch.object(TasafPaymentConfig, 'paylist_pdf_max_rows', None):
+            self.assertGreater(len(paylist_pdf_rows(self.paylist)), 1)

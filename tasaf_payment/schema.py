@@ -681,17 +681,23 @@ class Query(graphene.ObjectType):
 
     def resolve_paylist_pdf_rows(self, info, paylist_uuid):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_paylist_search_perms)
-        from tasaf_payment.reports import paylist_pdf_rows
+        from tasaf_payment.reports import PaylistPdfTooLarge, paylist_pdf_rows
         user = info.context.user
         paylist = visible_paylist(user, uuid=paylist_uuid)
-        return paylist_pdf_rows(paylist, location_q(user, ITEM_HOUSEHOLD_LOCATION)) if paylist else []
+        try:
+            return paylist_pdf_rows(paylist, location_q(user, ITEM_HOUSEHOLD_LOCATION)) if paylist else []
+        except PaylistPdfTooLarge as exc:
+            raise ValueError(_(str(exc)))
 
     def resolve_paylist_pdf_breakdown(self, info, paylist_uuid):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_paylist_search_perms)
-        from tasaf_payment.reports import paylist_pdf_breakdown
+        from tasaf_payment.reports import PaylistPdfTooLarge, paylist_pdf_breakdown
         user = info.context.user
         paylist = visible_paylist(user, uuid=paylist_uuid)
-        return paylist_pdf_breakdown(paylist, location_q(user, ITEM_HOUSEHOLD_LOCATION)) if paylist else None
+        try:
+            return paylist_pdf_breakdown(paylist, location_q(user, ITEM_HOUSEHOLD_LOCATION)) if paylist else None
+        except PaylistPdfTooLarge:
+            return None
 
     def resolve_paylist_benefit_breakdown(self, info, paylist_uuid):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_paylist_search_perms)

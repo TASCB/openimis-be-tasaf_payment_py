@@ -67,8 +67,12 @@ def message_time(paylist):
 def payee_code(group):
     """The household's HHID encoded for MUSE; empty when it is not a P3 HHID, which ``check``
     reports. The raw HHID is never sent."""
+    return payee_code_of(getattr(group, 'code', None))
+
+
+def payee_code_of(hhid):
     try:
-        return encode_hhid(getattr(group, 'code', None))
+        return encode_hhid(hhid)
     except PayeeCodeError:
         return ''
 

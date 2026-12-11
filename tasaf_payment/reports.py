@@ -335,67 +335,91 @@ def _location_names(location):
     return (chain + [''] * 4)[:4]
 
 
+EXPORT_GROUP = 'payment_account__group_beneficiary__group__'
+EXPORT_PLACES = [EXPORT_GROUP + 'location__' + 'parent__' * up + 'name' for up in (3, 2, 1, 0)]
+
+
+def _amount(value):
+    return float(value) if value is not None else None
+
+
+def _places(names):
+    chain = [name for name in names if name is not None]
+    return (chain + [''] * 4)[:4]
+
+
 def export_paylist_items(user, items):
+    import csv
+    import tempfile
     import uuid as _uuid
 
-    from django.core.files.base import ContentFile
-    from pandas import DataFrame
+    from django.core.files import File
     from core.models import ExportableQueryModel
     from individual.models import GroupIndividual
-    from tasaf_payment.muse.message import payee_code
+    from tasaf_payment.muse.message import payee_code_of
 
-    items = list(items.select_related(
-        'benefit_consumption', 'payment_account__group_beneficiary__group__location__parent__parent__parent',
-    ).order_by('date_created', 'id'))
-    group_ids = {i.payment_account.group_beneficiary.group_id for i in items
-                 if i.payment_account.group_beneficiary_id}
+    rows = items.order_by('date_created', 'id').values_list(
+        EXPORT_GROUP + 'id', EXPORT_GROUP + 'code', 'benefit_consumption__code',
+        'payment_account__account_number', 'payment_account__account_name', 'payment_account__fsp_name',
+        'payment_account__fsp_type', *EXPORT_PLACES, 'amount', 'net_amount', 'charge_amount', 'status',
+        'muse_reference', 'return_reason', 'settled_at')
     names = {}
     for group_id, first, last in (GroupIndividual.objects
-                                  .filter(group_id__in=group_ids, is_deleted=False, recipient_type='PRIMARY')
+                                  .filter(group_id__in=items.values(EXPORT_GROUP + 'id'), is_deleted=False,
+                                          recipient_type='PRIMARY')
                                   .values_list('group_id', 'individual__first_name', 'individual__last_name')):
         names.setdefault(group_id, f"{first or ''} {last or ''}".strip())
 
-    def amount(value):
-        return float(value) if value is not None else None
-
-    records = []
-    for item in items:
-        account = item.payment_account
-        group = account.group_beneficiary.group if account.group_beneficiary_id else None
-        records.append(dict(zip(PAYLIST_ITEM_EXPORT_COLUMNS, [
-            group.code if group else '',
-            payee_code(group),
-            names.get(group.id, '') if group else '',
-            item.benefit_consumption.code if item.benefit_consumption_id else '',
-            number_for(user, account.account_number), account.account_name or '', account.fsp_name,
-            account.fsp_type,
-            *_location_names(group.location if group else None),
-            amount(item.amount), amount(item.net_amount), amount(item.charge_amount),
-            item.status, item.muse_reference or '', item.return_reason or '',
-            item.settled_at.strftime('%Y-%m-%d %H:%M') if item.settled_at else '',
-        ])))
-    frame = DataFrame.from_records(records, columns=PAYLIST_ITEM_EXPORT_COLUMNS)
-
-    filename = f"{_uuid.uuid4()}.csv"
-    export = ExportableQueryModel(
-        name=filename,
-        model='PaylistItem',
-        content=ContentFile(frame.to_csv(index=False), filename),
-        user=user,
-        sql_query='tasaf_payment.reports.export_paylist_items',
-        file_format=ExportableQueryModel.FileFormat.CSV,
-    )
-    export.save()
-    logger.info("export_paylist_items: %s (%d row(s))", filename, len(records))
+    count = 0
+    with tempfile.TemporaryFile('w+', newline='') as handle:
+        writer = csv.writer(handle, lineterminator='\n')
+        writer.writerow(PAYLIST_ITEM_EXPORT_COLUMNS)
+        for (group_id, hhid, benefit, number, account_name, fsp_name, fsp_type, *rest) in rows.iterator(
+                chunk_size=2000):
+            places, (amount, net, charge, status, reference, reason, settled) = rest[:4], rest[4:]
+            writer.writerow([
+                hhid or '', payee_code_of(hhid) if group_id else '', names.get(group_id, '') if group_id else '',
+                benefit or '', number_for(user, number), account_name or '', fsp_name, fsp_type,
+                *_places(places), _amount(amount), _amount(net), _amount(charge), status, reference or '',
+                reason or '', settled.strftime('%Y-%m-%d %H:%M') if settled else '',
+            ])
+            count += 1
+        handle.seek(0)
+        filename = f"{_uuid.uuid4()}.csv"
+        export = ExportableQueryModel(
+            name=filename,
+            model='PaylistItem',
+            content=File(handle, filename),
+            user=user,
+            sql_query='tasaf_payment.reports.export_paylist_items',
+            file_format=ExportableQueryModel.FileFormat.CSV,
+        )
+        export.save()
+    logger.info("export_paylist_items: %s (%d row(s))", filename, count)
     return export.name
+
+
+class PaylistPdfTooLarge(Exception):
+    pass
+
+
+def _pdf_items(paylist, items_q):
+    from tasaf_payment.apps import TasafPaymentConfig
+    items = paylist.items.filter(items_q or Q(), is_deleted=False).exclude(status=PaylistItemStatus.WITHDRAWN)
+    limit = TasafPaymentConfig.paylist_pdf_max_rows
+    if limit:
+        count = items.count()
+        if count > limit:
+            raise PaylistPdfTooLarge(f'{count} payees: the paylist PDF is limited to {limit}; use Export CSV instead')
+    return items
 
 
 def paylist_pdf_rows(paylist, items_q=None):
     from tasaf_payment.muse.message import representative_names
 
+    items = _pdf_items(paylist, items_q)
     names = representative_names(paylist)
-    rows = (paylist.items.filter(items_q or Q(), is_deleted=False).exclude(status=PaylistItemStatus.WITHDRAWN)
-            .order_by('date_created', 'id')
+    rows = (items.order_by('date_created', 'id')
             .values_list('payment_account__group_beneficiary__group_id',
                          'payment_account__group_beneficiary__group__code',
                          'payment_account__group_beneficiary__group__json_ext__primary_recipient',
@@ -443,8 +467,7 @@ def item_breakdown(amount, charge, ext):
 def paylist_pdf_breakdown(paylist, items_q=None):
     payments, deductions = defaultdict(Decimal), defaultdict(Decimal)
     gross = Decimal('0')
-    rows = (paylist.items.filter(items_q or Q(), is_deleted=False).exclude(status=PaylistItemStatus.WITHDRAWN)
-            .values_list('amount', 'charge_amount', 'benefit_consumption__json_ext'))
+    rows = _pdf_items(paylist, items_q).values_list('amount', 'charge_amount', 'benefit_consumption__json_ext')
     for amount, charge, ext in rows:
         gross += as_decimal(amount)
         _add_breakdown(payments, deductions, amount, charge, ext)
