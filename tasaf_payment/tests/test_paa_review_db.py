@@ -9,6 +9,7 @@ from tasaf_payment import paa
 from tasaf_payment.apps import TasafPaymentConfig
 from tasaf_payment.models import PaaDistrictReview, PaaReviewStatus, PaymentAccount
 from tasaf_payment.paa import PaaReviewError, PaaReviewService
+from tasaf_payment.payable import Hold
 from tasaf_payment.tests.test_disbursement_db import _user
 
 
@@ -44,15 +45,25 @@ class PaaReviewDbTest(TestCase):
         self.assertTrue(paa.ensure_reviews(self.cycle))
         self.reviews = list(PaaDistrictReview.objects.filter(payment_cycle=self.cycle))
 
-    def pairs(self):
-        accounts = PaymentAccount.objects.filter(
-            is_deleted=False, **{f'{paa.GB_DISTRICT}__in': [r.district_id for r in self.reviews]})[:40]
-        return [(mock.Mock(json_ext={}), account) for account in accounts]
+    def payees(self):
+        from tasaf_payment.payable import stages
+        from tasaf_payment.services import ALL_BATCH_TYPES, PREVIEW_TARGETS
+        return [stage.chosen for stage in stages(paa._cycle_benefits(self.cycle), PREVIEW_TARGETS[ALL_BATCH_TYPES])]
+
+    def kept(self):
+        hold = Hold(self.cycle)
+        return {i for qs in self.payees() for i in hold.keep(qs).values_list('id', flat=True)}
+
+    def first_payee(self):
+        for qs in self.payees():
+            row = qs.order_by('id').values('id', '_account_id').first()
+            if row:
+                return row
+        self.skipTest('no payable payee in the cycle')
 
     def test_without_the_setting_nothing_is_held(self):
         with mock.patch.object(TasafPaymentConfig, 'paa_review_from', None):
-            pairs = self.pairs()
-            self.assertEqual(paa.hold_back(self.cycle, pairs), (pairs, 0))
+            self.assertIsNone(Hold.of(self.cycle))
 
     def test_one_review_per_district_and_none_twice(self):
         self.assertEqual({r.district_id for r in self.reviews}, paa.cycle_districts(self.cycle))
@@ -61,24 +72,18 @@ class PaaReviewDbTest(TestCase):
                             for r in self.reviews))
 
     def test_pending_districts_are_held_and_a_confirmed_one_is_released(self):
-        pairs = self.pairs()
-        if not pairs:
-            self.skipTest('no payment accounts in the cycle districts')
-        self.assertEqual(paa.hold_back(self.cycle, pairs), ([], len(pairs)))
-        district = PaymentAccount.objects.filter(id=pairs[0][1].id).values_list(paa.GB_DISTRICT, flat=True)[0]
+        payee = self.first_payee()
+        self.assertEqual(self.kept(), set())
+        district = PaymentAccount.objects.filter(id=payee['_account_id']).values_list(paa.GB_DISTRICT, flat=True)[0]
         review = next(r for r in self.reviews if r.district_id == district)
         PaaReviewService(self.user).confirm(review.id, 'All checked')
-        kept, held = paa.hold_back(self.cycle, pairs)
-        self.assertTrue(kept)
-        self.assertEqual(len(kept) + held, len(pairs))
+        self.assertIn(payee['id'], self.kept())
         review.refresh_from_db()
         self.assertEqual((review.status, review.decided_by), (PaaReviewStatus.CONFIRMED, self.user.username))
 
     def test_an_excluded_household_stays_out(self):
-        account = self.pairs()[0][1] if self.pairs() else None
-        if not account:
-            self.skipTest('no payment accounts in the cycle districts')
-        row = PaymentAccount.objects.filter(id=account.id).values(
+        payee = self.first_payee()
+        row = PaymentAccount.objects.filter(id=payee['_account_id']).values(
             'group_beneficiary_id', 'group_beneficiary__group__code', paa.GB_DISTRICT).first()
         review = next(r for r in self.reviews if r.district_id == row[paa.GB_DISTRICT])
         PaaReviewService(self.user).confirm(review.id, '', [
@@ -86,7 +91,7 @@ class PaaReviewDbTest(TestCase):
         review.refresh_from_db()
         self.assertEqual(review.status, PaaReviewStatus.CONFIRMED_WITH_EXCLUSIONS)
         self.assertIn(row['group_beneficiary_id'], paa.excluded_beneficiaries(self.cycle.id))
-        self.assertEqual(paa.hold_back(self.cycle, [(mock.Mock(json_ext={}), account)])[1], 1)
+        self.assertNotIn(payee['id'], self.kept())
 
     def test_exclusions_need_a_reason_and_a_household_of_the_district(self):
         review = self.reviews[0]

@@ -38,15 +38,16 @@ def provider_code(fsp_name, cache):
     return cache[fsp_name]
 
 
-def code_of(qs, fsp_name, cache=None):
+def code_of(qs, fsp_name, cache=None, code_for=provider_code):
     """CASE expression giving each row's EPAYMENT_CODE from its provider name."""
     cache = {} if cache is None else cache
     names = qs.order_by().values_list(fsp_name, flat=True).distinct()
-    whens = [When(**{fsp_name: name}, then=Value(provider_code(name, cache))) for name in names if name]
-    return Case(*whens, default=Value(UNMAPPED), output_field=CharField()) if whens else Value(UNMAPPED)
+    whens = [When(**{fsp_name: name}, then=Value(code_for(name, cache))) for name in names if name]
+    blank = Value(code_for(None, cache))
+    return Case(*whens, default=blank, output_field=CharField()) if whens else blank
 
 
-def provider_rows(qs, *, fsp_name, ext, household, net, charge, by=()):
+def provider_rows(qs, *, fsp_name, ext, household, net, charge, by=(), code_for=provider_code, cache=None):
     """{(*by values, code): row in reports.blank_row layout, households already counted}, in one query."""
     from tasaf_payment.reports import blank_row
     sums = {
@@ -60,7 +61,10 @@ def provider_rows(qs, *, fsp_name, ext, household, net, charge, by=()):
         **{column: Sum(Truncate(_number(ext, key))) for column, key in COUNTS.items()},
     }
     out = {}
-    for row in qs.order_by().annotate(_code=code_of(qs, fsp_name)).values(*by, '_code').annotate(**sums):
+    code = code_of(qs, fsp_name, cache, code_for)
+    for row in qs.order_by().annotate(_code=code).values(*by, '_code').annotate(**sums):
+        if not row['items']:
+            continue
         key = tuple(row[b] for b in by) + (row['_code'],)
         out[key] = {**blank_row(row['_code']), **{k: row[k] for k in sums},
                     **{k: int(row[k] or 0) for k in ('has_child', *COUNTS)}}

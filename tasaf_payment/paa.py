@@ -68,22 +68,6 @@ def excluded_beneficiaries(payment_cycle_id):
                .values_list('group_beneficiary_id', flat=True))
 
 
-def hold_back(payment_cycle, pairs):
-    """(kept pairs, held count): payees of districts not yet released, or excluded by their district."""
-    if not review_required(payment_cycle):
-        return pairs, 0
-    from tasaf_payment.models import PaymentAccount
-    released = released_districts(payment_cycle.id)
-    excluded = excluded_beneficiaries(payment_cycle.id)
-    where = {a: (gb, district) for a, gb, district in PaymentAccount.objects.filter(
-        id__in={account.id for _, account in pairs}).values_list('id', 'group_beneficiary_id', GB_DISTRICT)}
-    from tasaf_payment.carryover import CARRIED_KEY
-    kept = [(b, a) for b, a in pairs
-            if where.get(a.id, (None, None))[1] in released and where[a.id][0] not in excluded
-            and CARRIED_KEY not in (b.json_ext or {})]
-    return kept, len(pairs) - len(kept)
-
-
 def held_benefits(payment_cycle, benefit_plan_id):
     """{benefit_id: group_beneficiary_id} the review kept out of this cycle and nobody paid."""
     from social_protection.models import GroupBeneficiary

@@ -49,3 +49,11 @@ class ProviderSummaryDbTest(TestCase):
     def test_fsp_summary_rows_match_the_per_item_sum(self):
         self.items.update(status=PaylistItemStatus.PROCESSED)
         self.assert_same(item_rows(self.items), reference(self.items))
+
+
+class EmptyProviderSummaryDbTest(TestCase):
+
+    def test_nothing_to_sum_gives_no_rows(self):
+        from tasaf_payment.summary import item_rows
+        self.assertEqual(item_rows(PaylistItem.objects.none()), {})
+        self.assertEqual(item_rows(PaylistItem.objects.filter(id=None)), {})

@@ -4,10 +4,11 @@ import logging
 import uuid
 from decimal import Decimal
 from datetime import datetime, timezone
+from itertools import groupby, islice
 
 from django.db import transaction
 from django.utils.translation import gettext as _
-from django.db.models import Count, Exists, OuterRef, Q, Subquery, Sum
+from django.db.models import Count, Exists, OuterRef, Q, Sum, Value
 
 from core.services import BaseService
 from core.signals import register_service_signal
@@ -648,51 +649,51 @@ class PaylistService:
                 if not benefits.exists():
                     return {'success': False, 'error': _("tasaf_payment.error.benefits_already_on_paylists")}
 
-                from tasaf_payment.paa import ensure_reviews, hold_back
+                from tasaf_payment.paa import ensure_reviews
+                from tasaf_payment.payable import Hold, in_pay_order, resend_pairs, stages
+                from tasaf_payment.summary import code_of
                 cycle = getattr(locked, 'payment_cycle', None)
                 ensure_reviews(cycle)
-                taken, held_by_paa = set(), 0
-                for fsp_type, stored_type in fsp_targets:
-                    pairs = only_fsp(payable_pairs(benefits, fsp_type, skip=taken), fsp_code)
-                    taken.update(b.id for b, _ in pairs)
-                    pairs, held = hold_back(cycle, pairs)
-                    held_by_paa += held
-                    if not pairs:
+                hold, held_by_paa, fees = Hold.of(cycle), 0, {}
+                for stage in stages(benefits, fsp_targets, fsp_code, codes):
+                    kept = hold.keep(stage.chosen) if hold else stage.chosen
+                    if hold:
+                        held_by_paa += stage.chosen.count() - kept.count()
+                    if not kept.exists():
                         continue
                     # Re-sends are made only from the Unapplied page.
-                    origins = self._unapplied_origins(pairs) if destination == PaymentDestination.MUSE else {}
+                    origins = (self._unapplied_origins(resend_pairs(kept))
+                               if destination == PaymentDestination.MUSE else {})
                     if resends_only:
-                        groups = [(MusePaymentType.UNAPPLIED, [p for p in pairs if p[0].id in origins])]
+                        groups = [(MusePaymentType.UNAPPLIED, kept.filter(id__in=list(origins)))]
                     else:
-                        groups = [(MusePaymentType.PAYMENT, [p for p in pairs if p[0].id not in origins])]
+                        groups = [(MusePaymentType.PAYMENT, kept.exclude(id__in=list(origins)) if origins else kept)]
 
-                    for payment_type, group_pairs in groups:
-                        if not group_pairs:
-                            continue
+                    for payment_type, payees in groups:
                         # Per FSP (default), so each MUSE message carries a single provider.
-                        by_fsp = {}
-                        for pair in group_pairs:
-                            key = fsp_code_of(pair[1].fsp_name, codes) if per_fsp else ''
-                            by_fsp.setdefault(key, []).append(pair)
-                        for code, fsp_pairs in sorted(by_fsp.items()):
-                            if max_size and len(fsp_pairs) > max_size:
-                                chunks = [fsp_pairs[i:i + max_size] for i in range(0, len(fsp_pairs), max_size)]
-                            else:
-                                chunks = [fsp_pairs]
+                        code = code_of(payees, '_fsp_name', codes, fsp_code_of) if per_fsp else Value('')
+                        payees = payees.annotate(_code=code)
+                        counts = dict(payees.order_by().values('_code').annotate(n=Count('id')).values_list('_code', 'n'))
+                        rows = in_pay_order(payees, first='_code').values_list(
+                            '_code', 'id', 'code', 'amount', '_account_id', '_fsp_name').iterator(chunk_size=2000)
+                        for code, group in groupby(rows, key=lambda row: row[0]):
+                            group = (row[1:] for row in group)
+                            count = counts[code]
+                            size = min(max_size, count) if max_size else count
+                            total = -(-count // size)
 
                             group_id = uuid.uuid4()
-                            total = len(chunks)
                             now = datetime.now(tz=timezone.utc)
                             # Approved on the original paylist.
                             resend = payment_type == MusePaymentType.UNAPPLIED
                             if not resend and disbursement is None:
                                 from tasaf_payment.disbursement import DisbursementService
                                 disbursement = DisbursementService(self.user).create(payroll_id, payment_cycle_id)
-                            for seq, chunk in enumerate(chunks, start=1):
+                            for seq in range(1, total + 1):
                                 paylist = Paylist(
                                     payroll_id=payroll_id,
                                     payment_cycle_id=payment_cycle_id,
-                                    batch_type=stored_type,
+                                    batch_type=stage.stored_type,
                                     destination=destination,
                                     payment_type=payment_type,
                                     status=PaylistStatus.APPROVED if resend else PaylistStatus.PENDING_APPROVAL,
@@ -705,21 +706,28 @@ class PaylistService:
                                     batch_total=total,
                                 )
                                 paylist.save(user=self.user)
-                                item_objs = [
-                                    self._build_paylist_item(paylist, benefit, account, now, user_pk,
-                                                             origins.get(benefit.id))
-                                    for benefit, account in chunk
-                                ]
-                                assign_end_to_end_ids(item_objs)
-                                PaylistItem.objects.bulk_create(item_objs, batch_size=2000)
+                                written = 0
+                                while written < size:
+                                    batch = list(islice(group, min(2000, size - written)))
+                                    if not batch:
+                                        break
+                                    item_objs = [
+                                        self._build_paylist_item(
+                                            paylist, BenefitConsumption(id=bid, code=bcode, amount=amount),
+                                            account_id, fsp_name, now, user_pk, origins.get(bid), fees)
+                                        for bid, bcode, amount, account_id, fsp_name in batch
+                                    ]
+                                    assign_end_to_end_ids(item_objs)
+                                    PaylistItem.objects.bulk_create(item_objs, batch_size=2000)
+                                    written += len(batch)
                                 created.append({
                                     'paylist_uuid':   str(paylist.uuid),
-                                    'batch_type':     stored_type,
+                                    'batch_type':     stage.stored_type,
                                     'fsp_code':       code or None,
                                     'payment_type':   payment_type,
                                     'batch_sequence': seq,
                                     'batch_total':    total,
-                                    'item_count':     len(chunk),
+                                    'item_count':     written,
                                 })
 
                 if not created:
@@ -804,11 +812,14 @@ class PaylistService:
         """What generating this batch would do, without writing anything: who is included (count,
         amounts, per channel and FSP in the Reports summary layout), who is left out and why, and what
         will cause trouble later. Pairs benefits exactly as generate_sync does."""
-        from payroll.models import BenefitConsumption, BenefitConsumptionStatus, PayrollBenefitConsumption
+        from payroll.models import BenefitConsumption, BenefitConsumptionStatus, Payroll, PayrollBenefitConsumption
         from tasaf_payment.apps import TasafPaymentConfig
         from tasaf_payment.charges import ChargeError, gross_up
         from tasaf_payment.models import FspProfile
-        from tasaf_payment.reports import blank_row, add_payment, finish_rows
+        from tasaf_payment.payable import Hold, account_field, resend_pairs, stages
+        from tasaf_payment.reports import finish_rows
+        from tasaf_payment.summary import household_of, provider_rows
+        from tasaf_payment.unapplied import provider_changed, resend_origins
 
         error = self.payroll_status_error(payroll_id)
         if error:
@@ -827,64 +838,67 @@ class PaylistService:
         benefits = not_on_a_paylist(accepted)
         charges_on = bool(TasafPaymentConfig.apply_withdrawal_charges)
         profiles = {p.fsp_code: p for p in FspProfile.objects.filter(is_deleted=False)}
-        codes, fsp_codes, taken = {}, set(), set()
+        codes, fsp_codes = {}, set()
         excluded = {'ALREADY_ON_PAYLIST': accepted_count - benefits.count(), 'OTHER_FSP': 0, 'UNAPPLIED_RESEND': 0,
                     'PAA_REVIEW': 0}
-        from payroll.models import Payroll
-        from tasaf_payment.paa import hold_back
         cycle = getattr(Payroll.objects.filter(id=payroll_id).select_related('payment_cycle').first(),
                         'payment_cycle', None)
+        hold = Hold.of(cycle)
         channels, per_fsp, warnings = [], {}, []
         net_total = gross_total = 0
         included = 0
 
-        for fsp_type, stored_type in targets:
-            all_pairs = payable_pairs(benefits, fsp_type, skip=taken)
-            fsp_codes.update(fsp_code_of(a.fsp_name, codes) for _, a in all_pairs)
-            pairs = only_fsp(all_pairs, fsp_code, codes)
-            taken.update(b.id for b, _ in pairs)
-            pairs, held = hold_back(cycle, pairs)
-            excluded['PAA_REVIEW'] += held
-            resends = 0
+        for stage in stages(benefits, targets, fsp_code, codes):
+            fsp_codes.update(fsp_code_of(name, codes) for name in stage.names)
+            chosen = stage.chosen.count()
+            excluded['OTHER_FSP'] += stage.candidates.count() - chosen
+            kept = hold.keep(stage.chosen) if hold else stage.chosen
+            excluded['PAA_REVIEW'] += chosen - kept.count() if hold else 0
+            resends = []
             if destination == PaymentDestination.MUSE:
-                from tasaf_payment.unapplied import provider_changed, resend_origins
+                pairs = resend_pairs(kept)
                 origins = resend_origins([b.id for b, _ in pairs])
-                kept = [(b, a) for b, a in pairs if b.id not in origins or provider_changed(origins[b.id], a)]
-                resends, pairs = len(pairs) - len(kept), kept
-            excluded['OTHER_FSP'] += len(all_pairs) - len(pairs) - resends - held
-            excluded['UNAPPLIED_RESEND'] += resends
-
-            rows, no_band = {}, {}
-            channel_net = channel_gross = 0
-            for benefit, account in pairs:
-                code = fsp_code_of(account.fsp_name, codes)
-                net, charge, gross = benefit.amount or 0, 0, benefit.amount or 0
-                if charges_on:
+                resends = [b.id for b, a in pairs if b.id in origins and not provider_changed(origins[b.id], a)]
+            excluded['UNAPPLIED_RESEND'] += len(resends)
+            paid = (kept.exclude(id__in=resends) if resends else kept).annotate(_group_id=account_field('group_id'))
+            rows = {code: row for (code,), row in provider_rows(
+                paid, fsp_name='_fsp_name', ext='json_ext', household=household_of('json_ext', '_group_id'),
+                net='amount', charge=Value(0), code_for=fsp_code_of, cache=codes).items()}
+            charges, no_band = {}, {}
+            if charges_on:
+                for name, amount, count in (paid.order_by().values('_fsp_name', 'amount').annotate(n=Count('id'))
+                                            .values_list('_fsp_name', 'amount', 'n')):
+                    code = fsp_code_of(name, codes)
                     try:
-                        net, charge, gross = gross_up(account.fsp_name, benefit.amount)
+                        charge = gross_up(name, amount)[1]
                     except ChargeError:
-                        no_band[code] = no_band.get(code, 0) + 1
-                add_payment(rows.setdefault(code, blank_row(code)), benefit, account, net, charge)
-                fsp_row = per_fsp.setdefault(code, {'fsp_code': code, 'payments': 0, 'gross': 0})
-                fsp_row['payments'] += 1
-                fsp_row['gross'] += gross
-                channel_net += net
+                        no_band[code] = no_band.get(code, 0) + count
+                        continue
+                    charges[code] = charges.get(code, 0) + charge * count
+            channel_net = channel_gross = 0
+            for code, row in rows.items():
+                row['withdrawal_charges'] = charges.get(code, 0)
+                gross = row['total_paid'] + row['withdrawal_charges']
+                per_fsp[code] = {'fsp_code': code, 'payments': per_fsp.get(code, {}).get('payments', 0) + row['items'],
+                                 'gross': per_fsp.get(code, {}).get('gross', 0) + gross}
+                channel_net += row['total_paid']
                 channel_gross += gross
 
             if destination == PaymentDestination.MUSE:
-                for code, row in rows.items():
+                for code, row in sorted(rows.items()):
                     p = profiles.get(code)
                     if not (p and p.bank_name and p.bic and p.fsp_type):
                         warnings.append({'code': 'FSP_MISSING_MUSE_DETAILS', 'fsp_code': code,
-                                         'payments': row['items'], 'awaiting_muse': fsp_type == 'MOBILE'})
-            for code, count in no_band.items():
+                                         'payments': row['items'], 'awaiting_muse': stage.fsp_type == 'MOBILE'})
+            for code, count in sorted(no_band.items()):
                 warnings.append({'code': 'NO_CHARGE_BAND', 'fsp_code': code, 'payments': count})
 
             summary_rows, totals = finish_rows(rows)
-            channels.append({'batch_type': stored_type, 'included': len(pairs),
+            count = totals['items']
+            channels.append({'batch_type': stage.stored_type, 'included': count,
                              'net_total': float(channel_net), 'gross_total': float(channel_gross),
                              'rows': [_jsonable(r) for r in summary_rows], 'totals': _jsonable(totals)})
-            included += len(pairs)
+            included += count
             net_total += channel_net
             gross_total += channel_gross
 
@@ -928,7 +942,7 @@ class PaylistService:
             del origins[benefit.id]
         return origins
 
-    def _build_paylist_item(self, paylist, benefit, account, now, user_pk, origin=None):
+    def _build_paylist_item(self, paylist, benefit, account_id, fsp_name, now, user_pk, origin=None, fees=None):
         """One line, grossed up when charges are on; a missing tariff band is flagged, never charged as zero."""
         from tasaf_payment.apps import TasafPaymentConfig
         net = benefit.amount
@@ -938,15 +952,19 @@ class PaylistService:
         if origin is not None:
             net, charge, gross = origin.net_amount, origin.charge_amount, origin.amount
         elif TasafPaymentConfig.apply_withdrawal_charges:
-            from tasaf_payment.charges import ChargeError, gross_up
-            try:
-                net, charge, gross = gross_up(account.fsp_name, benefit.amount)
-            except ChargeError as exc:
-                note = {'charge_error': exc.code, 'detail': exc.message}
+            fees = {} if fees is None else fees
+            key = (fsp_name, benefit.amount)
+            if key not in fees:
+                from tasaf_payment.charges import ChargeError, gross_up
+                try:
+                    fees[key] = (gross_up(fsp_name, benefit.amount), None)
+                except ChargeError as exc:
+                    fees[key] = ((net, charge, gross), {'charge_error': exc.code, 'detail': exc.message})
+            (net, charge, gross), note = fees[key]
         return PaylistItem(
             id=uuid.uuid4(),
             paylist=paylist,
-            payment_account=account,
+            payment_account_id=account_id,
             benefit_consumption=benefit,
             amount=gross,
             net_amount=net,
@@ -1187,20 +1205,6 @@ def eligible_account_exists(individual_ref, released=None, excluded=None, fsp_ty
     return Exists(accounts_of(eligible_accounts(fsp_types, released, excluded), individual_ref))
 
 
-def payable_pairs(benefits, fsp_type, skip=()):
-    """[(benefit, account)] for the benefits (a queryset) whose member has an eligible account of this channel,
-    paired in the database; benefit ids in skip are left out. A member of two households: the newest account is paid.
-    Stable order: account number, then benefit."""
-    account = (accounts_of(eligible_accounts([fsp_type]), OuterRef('individual_id'))
-               .order_by('-date_created', 'id').values('id')[:1])
-    payable = benefits.annotate(payable_account_id=Subquery(account)).filter(payable_account_id__isnull=False)
-    accounts = (PaymentAccount.objects.filter(id__in=payable.values('payable_account_id'))
-                .select_related('group_beneficiary').defer('json_ext', 'group_beneficiary__json_ext').in_bulk())
-    pairs = [(b, accounts[b.payable_account_id]) for b in payable if b.id not in skip]
-    pairs.sort(key=lambda p: ((p[1].account_number or ''), str(p[0].id)))
-    return pairs
-
-
 def fsp_code_of(fsp_name, cache):
     from tasaf_payment.charges import ChargeError, resolve_fsp_code
     if fsp_name not in cache:
@@ -1209,13 +1213,6 @@ def fsp_code_of(fsp_name, cache):
         except ChargeError:
             cache[fsp_name] = fsp_name or '—'
     return cache[fsp_name]
-
-
-def only_fsp(pairs, fsp_code, cache=None):
-    if not fsp_code:
-        return pairs
-    cache = {} if cache is None else cache
-    return [(b, a) for b, a in pairs if fsp_code_of(a.fsp_name, cache) == fsp_code]
 
 
 def exclusion_reasons(individual_ids, fsp_type):
@@ -1278,7 +1275,7 @@ def _count_per_payroll(payroll_benefits):
 def _ready_resends(pending, held):
     """{payroll_id: payees left that the Unapplied page re-sends (same provider), so Generate skips them}."""
     from payroll.models import BenefitConsumption
-    from tasaf_payment.paa import hold_back
+    from tasaf_payment.payable import Hold, resend_pairs, stages
     from tasaf_payment.unapplied import RESEND_ACTIONS, provider_changed, resend_origins
     ids = list(PaylistItem.objects.filter(
         benefit_consumption_id__in=pending.values('benefit_id'), is_deleted=False, status=PaylistItemStatus.UNAPPLIED,
@@ -1291,14 +1288,11 @@ def _ready_resends(pending, held):
     for payroll_id in set(pending.filter(benefit_id__in=ids).values_list('payroll_id', flat=True)):
         rows = BenefitConsumption.objects.filter(
             id__in=pending.filter(payroll_id=payroll_id, benefit_id__in=ids).values('benefit_id'))
-        pairs, taken = [], set()
-        for fsp_type, _stored in PREVIEW_TARGETS[ALL_BATCH_TYPES]:
-            found = payable_pairs(rows, fsp_type, skip=taken)
-            taken.update(b.id for b, _ in found)
-            pairs += found
-        if payroll_id in held:
-            pairs, _ = hold_back(held[payroll_id], pairs)
-        counts[payroll_id] = sum(1 for b, a in pairs if b.id in origins and not provider_changed(origins[b.id], a))
+        hold = Hold(held[payroll_id]) if payroll_id in held else None
+        counts[payroll_id] = sum(
+            1 for stage in stages(rows, PREVIEW_TARGETS[ALL_BATCH_TYPES])
+            for b, a in resend_pairs(hold.keep(stage.chosen) if hold else stage.chosen)
+            if b.id in origins and not provider_changed(origins[b.id], a))
     return counts
 
 

@@ -9,7 +9,7 @@ from django.test.utils import CaptureQueriesContext
 from tasaf_payment.apps import TasafPaymentConfig
 from tasaf_payment.models import (UNAPPLIED_ACTION_KEY, Paylist, PaylistItem, PaylistItemStatus, PaylistStatus,
                                   PaymentAccount, PreAuditStatus, VerificationStatus)
-from tasaf_payment.services import ALL_BATCH_TYPES, PaylistService
+from tasaf_payment.services import ALL_BATCH_TYPES, PaylistService, eligible_accounts
 
 
 class PayrollsToGenerateDbTest(TestCase):
@@ -122,17 +122,35 @@ class PayablePairsDbTest(TestCase):
         from payroll.models import BenefitConsumption
         return BenefitConsumption.objects.filter(id=item.benefit_consumption_id)
 
-    def test_pairs_do_not_load_household_json(self):
-        from tasaf_payment.services import payable_pairs
+    def paid_from(self, item, fsp_code=None):
+        from tasaf_payment.payable import stages
+        stage = stages(self.benefits(item), [('BANK', 'BANK')], fsp_code)[0]
+        return list(stage.chosen.values_list('_account_id', flat=True)), stage.candidates.count()
+
+    def test_a_member_of_two_households_is_paid_once_from_the_newest_account(self):
+        from datetime import timedelta
+        from individual.models import GroupIndividual
         item = self.bank_item()
-        [(benefit, account)] = payable_pairs(self.benefits(item), 'BANK')
-        self.assertIn('json_ext', account.get_deferred_fields())
-        self.assertIn('json_ext', account.group_beneficiary.get_deferred_fields())
-        self.assertFalse(type(benefit).individual.is_cached(benefit))
+        mine = PaymentAccount.objects.get(id=item.payment_account_id)
+        other = eligible_accounts(['BANK']).exclude(group_id=mine.group_id).order_by('id').first()
+        if other is None:
+            self.skipTest('needs a second payable BANK household')
+        GroupIndividual(group_id=other.group_id, individual_id=item.benefit_consumption.individual_id,
+                        json_ext={}).save(user=self.user)
+        PaymentAccount.objects.filter(id=other.id).update(date_created=mine.date_created + timedelta(days=1))
+        self.assertEqual(self.paid_from(item)[0], [other.id])
+        PaymentAccount.objects.filter(id=other.id).update(date_created=mine.date_created - timedelta(days=1))
+        self.assertEqual(self.paid_from(item)[0], [mine.id])
+
+    def test_another_providers_payee_is_left_for_the_next_channel(self):
+        from tasaf_payment.services import fsp_code_of
+        item = self.bank_item()
+        code = fsp_code_of(item.payment_account.fsp_name, {})
+        self.assertEqual(self.paid_from(item, code), ([item.payment_account_id], 1))
+        self.assertEqual(self.paid_from(item, 'NO-SUCH-FSP'), ([], 1))
 
     def test_account_on_another_plans_enrolment_pays_the_household(self):
         from social_protection.models import BenefitPlan, GroupBeneficiary
-        from tasaf_payment.services import payable_pairs
         item = self.bank_item()
         account = PaymentAccount.objects.select_related('group_beneficiary').get(id=item.payment_account_id)
         other_plan = BenefitPlan.objects.filter(is_deleted=False).exclude(
@@ -145,5 +163,4 @@ class PayablePairsDbTest(TestCase):
         account.group_beneficiary = other
         account.save(user=self.user)
         self.assertEqual(account.group_id, other.group_id)
-        [(_benefit, paid_from)] = payable_pairs(self.benefits(item), 'BANK')
-        self.assertEqual(paid_from.id, account.id)
+        self.assertEqual(self.paid_from(item)[0], [account.id])
