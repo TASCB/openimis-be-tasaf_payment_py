@@ -72,20 +72,13 @@ def visible_items(disbursement, user):
 
 
 def report(disbursement, items):
-    from tasaf_payment.charges import resolve_fsp_code
-    from tasaf_payment.reports import blank_row, add_payment, finish_rows
+    from tasaf_payment.reports import finish_rows
     from tasaf_payment.services import _jsonable
+    from tasaf_payment.summary import item_rows
 
-    codes, by_type = {}, {}
-    for item in (items.select_related('paylist', 'payment_account__group_beneficiary', 'benefit_consumption')
-                 .iterator(chunk_size=2000)):
-        account = item.payment_account
-        if account.fsp_name not in codes:
-            codes[account.fsp_name] = resolve_fsp_code(account.fsp_name) or 'UNMAPPED'
-        code = codes[account.fsp_name]
-        rows = by_type.setdefault(item.paylist.batch_type, {})
-        add_payment(rows.setdefault(code, blank_row(code)), item.benefit_consumption, account,
-                    item.net_amount if item.net_amount is not None else item.amount, item.charge_amount)
+    by_type = {}
+    for (batch_type, code), row in item_rows(items, by=('paylist__batch_type',)).items():
+        by_type.setdefault(batch_type, {})[code] = row
     channels = []
     for batch_type in sorted(by_type):
         rows, channel_totals = finish_rows(by_type[batch_type])

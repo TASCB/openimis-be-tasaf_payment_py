@@ -98,7 +98,8 @@ def finish_rows(rows):
     out = []
     for code in sorted(rows):
         row = dict(rows[code])
-        row['households'] = len(row['households'])
+        if isinstance(row['households'], set):
+            row['households'] = len(row['households'])
         out.append(row)
 
     totals = blank_row('TOTAL')
@@ -120,11 +121,8 @@ def epayment_summary_by_fsp(payment_cycle_id=None, date_from=None, date_to=None,
     ``PaylistItem.settled_at`` — the date the money actually landed, not the date the batch
     was generated, which is the date an auditor means.
     """
-    qs = (
-        PaylistItem.objects
-        .filter(is_deleted=False, status=PaylistItemStatus.PROCESSED)
-        .select_related('payment_account', 'benefit_consumption')
-    )
+    from tasaf_payment.summary import item_rows
+    qs = PaylistItem.objects.filter(is_deleted=False, status=PaylistItemStatus.PROCESSED)
     if payment_cycle_id:
         qs = qs.filter(cycle_q(payment_cycle_id))
     if destination:
@@ -134,26 +132,7 @@ def epayment_summary_by_fsp(payment_cycle_id=None, date_from=None, date_to=None,
     if date_to:
         qs = qs.filter(settled_at__lte=date_to)
 
-    # resolve_fsp_code hits the DB, so cache per distinct name rather than per row.
-    code_cache = {}
-
-    rows = defaultdict(lambda: None)
-
-    for item in qs.iterator(chunk_size=2000):
-        account = item.payment_account
-        fsp_name = getattr(account, 'fsp_name', None)
-        if fsp_name not in code_cache:
-            code_cache[fsp_name] = resolve_fsp_code(fsp_name)
-        code = code_cache[fsp_name] or 'UNMAPPED'
-
-        row = rows[code]
-        if row is None:
-            row = rows[code] = blank_row(code)
-
-        add_payment(row, item.benefit_consumption, account, item.net_amount if item.net_amount is not None
-                    else item.amount, item.charge_amount)
-
-    out, totals = finish_rows(rows)
+    out, totals = finish_rows({code: row for (code,), row in item_rows(qs).items()})
 
     logger.info(
         "epayment_summary_by_fsp: %d FSP row(s), %d item(s), %s households",
