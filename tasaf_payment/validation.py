@@ -17,6 +17,7 @@ class PaymentAccountValidation(BaseModelValidation):
             *validate_fsp_type(data),
             *validate_mobile_number(data),
             *validate_not_masked(data),
+            *validate_one_primary(data),
         ]
         if errors:
             from django.core.exceptions import ValidationError
@@ -31,6 +32,7 @@ class PaymentAccountValidation(BaseModelValidation):
             *validate_mobile_number(data, existing),
             *validate_paid_account_lock(data, existing),
             *validate_not_masked(data),
+            *validate_one_primary(data, existing),
         ]
         if errors:
             from django.core.exceptions import ValidationError
@@ -40,6 +42,16 @@ class PaymentAccountValidation(BaseModelValidation):
     @classmethod
     def validate_delete(cls, user, **data):
         super().validate_delete(user, **data)
+
+
+def validate_one_primary(data, existing=None):
+    """A household has one primary account; a second one is refused (Case Management moves the primary)."""
+    from tasaf_payment.primary_account import household_has_primary
+    primary = data['is_primary'] if data.get('is_primary') is not None else bool(existing and existing.is_primary)
+    gb_id = data.get('group_beneficiary_id') or (existing.group_beneficiary_id if existing else None)
+    if primary and gb_id and household_has_primary(gb_id, exclude_id=existing.id if existing else None):
+        return [{"message": _("tasaf_payment.validation.household_has_primary_account")}]
+    return []
 
 
 def validate_required_field(data, field):

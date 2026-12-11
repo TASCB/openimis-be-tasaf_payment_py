@@ -102,17 +102,23 @@ class DisbursementDbTest(TestCase):
             return
         self.assertNotIn(str(self.payroll_id), listed())
 
-    def test_household_with_bank_and_mobile_primary_is_paid_once(self):
+    def test_household_is_paid_once_from_its_one_primary_account(self):
+        from django.db import IntegrityError, transaction
         item = (PaylistItem.objects.filter(paylist__payroll_id=self.payroll_id, is_deleted=False,
                                            payment_account__fsp_type='BANK')
                 .select_related('payment_account').first())
         if not item:
             self.skipTest('needs a BANK payee on the payroll')
         bank = item.payment_account
-        mobile = PaymentAccount(group_beneficiary_id=bank.group_beneficiary_id, account_number='255712345678',
-                                fsp_type='MOBILE', fsp_name='M-Pesa', is_primary=True,
-                                verification_status=VerificationStatus.VERIFIED,
-                                pre_audit_status=PreAuditStatus.PASSED)
+
+        def mobile(primary):
+            return PaymentAccount(group_beneficiary_id=bank.group_beneficiary_id, account_number='255712345678',
+                                  fsp_type='MOBILE', fsp_name='M-Pesa', is_primary=primary,
+                                  verification_status=VerificationStatus.VERIFIED,
+                                  pre_audit_status=PreAuditStatus.PASSED)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            mobile(True).save(username='Admin')
+        mobile = mobile(False)
         mobile.save(username='Admin')
         preview = PaylistService(self.maker).preview_generation(self.payroll_id, ALL_BATCH_TYPES, 'MUSE')
         disbursement = self.generate()

@@ -162,6 +162,8 @@ class Command(BaseCommand):
 
             beneficiaries = list(
                 GroupBeneficiary.objects.filter(is_deleted=False)
+                .exclude(group_id__in=PaymentAccount.objects.filter(is_primary=True, is_deleted=False)
+                         .values('group_id'))
                 .select_related('group')[:wanted]
             )
             if wanted and not beneficiaries:

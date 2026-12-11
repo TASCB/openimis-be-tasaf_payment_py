@@ -101,7 +101,7 @@ def bind_service_signals():
                 return
 
             verified_account_sq = PaymentAccount.objects.filter(
-                group_beneficiary=OuterRef('pk'),
+                group_id=OuterRef('group_id'),
                 verification_status=VerificationStatus.VERIFIED,
                 is_primary=True,
                 is_deleted=False,

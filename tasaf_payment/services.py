@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from django.db import transaction
 from django.utils.translation import gettext as _
-from django.db.models import Count, Exists, OuterRef, Q, Sum
+from django.db.models import Count, Exists, OuterRef, Q, Subquery, Sum
 
 from core.services import BaseService
 from core.signals import register_service_signal
@@ -162,6 +162,10 @@ class PaymentAccountService(BaseService):
 
     @register_service_signal('payment_account_service.create')
     def create(self, obj_data):
+        if obj_data.get('is_primary') is None:
+            # A household's first account is its primary one.
+            from tasaf_payment.primary_account import household_has_primary
+            obj_data = {**obj_data, 'is_primary': not household_has_primary(obj_data.get('group_beneficiary_id'))}
         return super().create(obj_data)
 
     @register_service_signal('payment_account_service.update')
@@ -639,9 +643,9 @@ class PaylistService:
                 )
                 if not accepted.exists():
                     return {'success': False, 'error': _("tasaf_payment.error.no_accepted_benefits")}
-                benefits = list(not_on_a_paylist(accepted).select_related('individual'))
-                skipped_on_paylist = accepted.count() - len(benefits)
-                if not benefits:
+                benefits = not_on_a_paylist(accepted)
+                skipped_on_paylist = accepted.count() - benefits.count()
+                if not benefits.exists():
                     return {'success': False, 'error': _("tasaf_payment.error.benefits_already_on_paylists")}
 
                 from tasaf_payment.paa import ensure_reviews, hold_back
@@ -649,7 +653,7 @@ class PaylistService:
                 ensure_reviews(cycle)
                 taken, held_by_paa = set(), 0
                 for fsp_type, stored_type in fsp_targets:
-                    pairs = [p for p in only_fsp(payable_pairs(benefits, fsp_type), fsp_code) if p[0].id not in taken]
+                    pairs = only_fsp(payable_pairs(benefits, fsp_type, skip=taken), fsp_code)
                     taken.update(b.id for b, _ in pairs)
                     pairs, held = hold_back(cycle, pairs)
                     held_by_paa += held
@@ -761,31 +765,37 @@ class PaylistService:
             )
 
     def payrolls_to_generate(self):
-        from payroll.models import BenefitConsumption, BenefitConsumptionStatus, Payroll, PayrollBenefitConsumption
+        """Approved payrolls with payees not on a paylist: payees left and ready to pay, counted in the database."""
+        from payroll.models import BenefitConsumptionStatus, Payroll, PayrollBenefitConsumption
+        from tasaf_payment.carryover import carried_q
+        from tasaf_payment.paa import excluded_beneficiaries, released_districts, review_required
+        payrolls = list(Payroll.objects.filter(status__in=self.ALLOWED_PAYROLL_STATUSES, is_deleted=False)
+                        .select_related('payment_cycle').order_by('-date_created'))
+        if not payrolls:
+            return []
+        pending = PayrollBenefitConsumption.objects.filter(
+            payroll_id__in=[p.id for p in payrolls], is_deleted=False,
+            benefit__status=BenefitConsumptionStatus.ACCEPTED, benefit__is_deleted=False,
+        ).filter(~Exists(benefits_on_a_paylist().filter(benefit_consumption_id=OuterRef('benefit_id'))))
+        left = _count_per_payroll(pending)
+        individual = OuterRef('benefit__individual_id')
+        held = {p.id: p.payment_cycle for p in payrolls if left.get(p.id) and review_required(p.payment_cycle)}
+        ready = _count_per_payroll(pending.exclude(payroll_id__in=list(held)).filter(eligible_account_exists(individual)))
+        for payroll_id, cycle in held.items():
+            ready.update(_count_per_payroll(pending.filter(payroll_id=payroll_id).exclude(carried_q('benefit__')).filter(
+                eligible_account_exists(individual, released_districts(cycle.id), excluded_beneficiaries(cycle.id)))))
+        if self._resolve_destination(None) == PaymentDestination.MUSE:
+            for payroll_id, resends in _ready_resends(pending, held).items():
+                ready[payroll_id] = ready.get(payroll_id, 0) - resends
         out = []
-        for payroll in (Payroll.objects.filter(status__in=self.ALLOWED_PAYROLL_STATUSES, is_deleted=False)
-                        .select_related('payment_cycle').order_by('-date_created')):
-            accepted = BenefitConsumption.objects.filter(
-                id__in=PayrollBenefitConsumption.objects.filter(payroll_id=payroll.id, is_deleted=False)
-                .values('benefit_id'),
-                status=BenefitConsumptionStatus.ACCEPTED, is_deleted=False,
-            )
-            benefits = list(not_on_a_paylist(accepted))
-            if benefits:
-                ready, pairs = set(), []
-                for fsp_type, _stored in PREVIEW_TARGETS[ALL_BATCH_TYPES]:
-                    found = payable_pairs([b for b in benefits if b.id not in ready], fsp_type)
-                    ready.update(b.id for b, _ in found)
-                    pairs += found
-                if self._resolve_destination(None) == PaymentDestination.MUSE:
-                    from tasaf_payment.unapplied import provider_changed, resend_origins
-                    origins = resend_origins([b.id for b, _ in pairs])
-                    ready -= {b.id for b, a in pairs if b.id in origins and not provider_changed(origins[b.id], a)}
-                cycle = payroll.payment_cycle
-                out.append({'id': str(payroll.id), 'name': payroll.name, 'payees_left': len(benefits),
-                            'ready': len(ready),
-                            'payment_cycle_id': str(cycle.id) if cycle else None,
-                            'payment_cycle_code': getattr(cycle, 'code', None)})
+        for payroll in payrolls:
+            if not left.get(payroll.id):
+                continue
+            cycle = payroll.payment_cycle
+            out.append({'id': str(payroll.id), 'name': payroll.name, 'payees_left': left[payroll.id],
+                        'ready': max(ready.get(payroll.id, 0), 0),
+                        'payment_cycle_id': str(cycle.id) if cycle else None,
+                        'payment_cycle_code': getattr(cycle, 'code', None)})
         return out
 
     @check_authentication
@@ -814,11 +824,11 @@ class PaylistService:
             status=BenefitConsumptionStatus.ACCEPTED, is_deleted=False,
         )
         accepted_count = accepted.count()
-        benefits = list(not_on_a_paylist(accepted))
+        benefits = not_on_a_paylist(accepted)
         charges_on = bool(TasafPaymentConfig.apply_withdrawal_charges)
         profiles = {p.fsp_code: p for p in FspProfile.objects.filter(is_deleted=False)}
-        codes, fsp_codes, paired, taken = {}, set(), set(), set()
-        excluded = {'ALREADY_ON_PAYLIST': accepted_count - len(benefits), 'OTHER_FSP': 0, 'UNAPPLIED_RESEND': 0,
+        codes, fsp_codes, taken = {}, set(), set()
+        excluded = {'ALREADY_ON_PAYLIST': accepted_count - benefits.count(), 'OTHER_FSP': 0, 'UNAPPLIED_RESEND': 0,
                     'PAA_REVIEW': 0}
         from payroll.models import Payroll
         from tasaf_payment.paa import hold_back
@@ -829,8 +839,7 @@ class PaylistService:
         included = 0
 
         for fsp_type, stored_type in targets:
-            all_pairs = payable_pairs([b for b in benefits if b.id not in taken], fsp_type)
-            paired.update(b.id for b, _ in all_pairs)
+            all_pairs = payable_pairs(benefits, fsp_type, skip=taken)
             fsp_codes.update(fsp_code_of(a.fsp_name, codes) for _, a in all_pairs)
             pairs = only_fsp(all_pairs, fsp_code, codes)
             taken.update(b.id for b, _ in pairs)
@@ -879,10 +888,12 @@ class PaylistService:
             net_total += channel_net
             gross_total += channel_gross
 
-        missing = [b for b in benefits if b.id not in paired]
-        reasons = combined_exclusion_reasons([b.individual_id for b in missing], [t for t, _ in targets])
-        for b in missing:
-            reason = reasons.get(b.individual_id, 'NO_ACCOUNT')
+        channel_types = [t for t, _ in targets]
+        missing = list(benefits.exclude(eligible_account_exists(OuterRef('individual_id'), fsp_types=channel_types))
+                       .values_list('individual_id', flat=True))
+        reasons = combined_exclusion_reasons(list(set(missing)), channel_types)
+        for individual in missing:
+            reason = reasons.get(individual, 'NO_ACCOUNT')
             excluded[reason] = excluded.get(reason, 0) + 1
 
         return {
@@ -1143,31 +1154,49 @@ def _jsonable(row):
     return {k: float(v) if isinstance(v, Decimal) else v for k, v in row.items()}
 
 
-def eligible_accounts(individual_ids, fsp_type):
-    """{individual_id: PaymentAccount}: primary account of this channel, VERIFIED, pre-audit PASSED, valid mobile.
-    The one rule shared by generation and its preview."""
+def eligible_accounts(fsp_types=None, released=None, excluded=None):
+    """The payment rule, the only copy: primary account, VERIFIED, pre-audit PASSED, household with a P3 HHID,
+    of these channels (MOBILE only with a valid number); with released/excluded, also the PAA review hold."""
+    from tasaf_payment.msisdn import MSISDN_DB_PATTERN
+    from tasaf_payment.paa import GB_DISTRICT
+    from tasaf_payment.payee_code import HHID_DB_PATTERN
+    channel = Q()
+    for fsp_type in fsp_types or [t for t, _ in PREVIEW_TARGETS[ALL_BATCH_TYPES]]:
+        channel |= Q(fsp_type=fsp_type, account_number__regex=MSISDN_DB_PATTERN) if fsp_type == 'MOBILE' \
+            else Q(fsp_type=fsp_type)
     qs = PaymentAccount.objects.filter(
-        group_beneficiary__group__groupindividuals__individual_id__in=individual_ids,
-        group_beneficiary__group__groupindividuals__is_deleted=False,
+        channel,
+        group__code__regex=HHID_DB_PATTERN,
         verification_status=VerificationStatus.VERIFIED,
         pre_audit_status=PreAuditStatus.PASSED,
         is_primary=True,
         is_deleted=False,
-        fsp_type=fsp_type,
     )
-    if fsp_type == 'MOBILE':
-        from tasaf_payment.msisdn import MSISDN_DB_PATTERN
-        qs = qs.filter(account_number__regex=MSISDN_DB_PATTERN)
-    rows = list(qs.values_list('id', 'group_beneficiary__group__groupindividuals__individual_id'))
-    accounts = PaymentAccount.objects.select_related('group_beneficiary__group').in_bulk({a for a, _ in rows})
-    return {individual: accounts[account] for account, individual in rows
-            if has_p3_hhid(accounts[account].group_beneficiary.group.code)}
+    if released is not None:
+        qs = qs.filter(**{f'{GB_DISTRICT}__in': released}).exclude(group_beneficiary_id__in=excluded or ())
+    return qs
 
 
-def payable_pairs(benefits, fsp_type):
-    """[(benefit, account)] in a stable order (account number, then benefit)."""
-    account_map = eligible_accounts([b.individual_id for b in benefits], fsp_type)
-    pairs = [(b, account_map[b.individual_id]) for b in benefits if b.individual_id in account_map]
+def accounts_of(accounts, individual_ref):
+    # One filter() call, so both conditions apply to the same membership row.
+    return accounts.filter(group__groupindividuals__individual_id=individual_ref,
+                           group__groupindividuals__is_deleted=False)
+
+
+def eligible_account_exists(individual_ref, released=None, excluded=None, fsp_types=None):
+    return Exists(accounts_of(eligible_accounts(fsp_types, released, excluded), individual_ref))
+
+
+def payable_pairs(benefits, fsp_type, skip=()):
+    """[(benefit, account)] for the benefits (a queryset) whose member has an eligible account of this channel,
+    paired in the database; benefit ids in skip are left out. A member of two households: the newest account is paid.
+    Stable order: account number, then benefit."""
+    account = (accounts_of(eligible_accounts([fsp_type]), OuterRef('individual_id'))
+               .order_by('-date_created', 'id').values('id')[:1])
+    payable = benefits.annotate(payable_account_id=Subquery(account)).filter(payable_account_id__isnull=False)
+    accounts = (PaymentAccount.objects.filter(id__in=payable.values('payable_account_id'))
+                .select_related('group_beneficiary').defer('json_ext', 'group_beneficiary__json_ext').in_bulk())
+    pairs = [(b, accounts[b.payable_account_id]) for b in payable if b.id not in skip]
     pairs.sort(key=lambda p: ((p[1].account_number or ''), str(p[0].id)))
     return pairs
 
@@ -1192,11 +1221,11 @@ def only_fsp(pairs, fsp_code, cache=None):
 def exclusion_reasons(individual_ids, fsp_type):
     """Why each individual has no payable account of this channel: the stage it is closest to."""
     rows = PaymentAccount.objects.filter(
-        group_beneficiary__group__groupindividuals__individual_id__in=individual_ids,
-        group_beneficiary__group__groupindividuals__is_deleted=False,
+        group__groupindividuals__individual_id__in=individual_ids,
+        group__groupindividuals__is_deleted=False,
         is_primary=True, is_deleted=False,
-    ).values_list('group_beneficiary__group__groupindividuals__individual_id', 'fsp_type',
-                  'verification_status', 'pre_audit_status', 'account_number', 'group_beneficiary__group__code')
+    ).values_list('group__groupindividuals__individual_id', 'fsp_type',
+                  'verification_status', 'pre_audit_status', 'account_number', 'group__code')
     by_individual, no_hhid = {}, set()
     for individual, account_type, verification, pre_audit, number, code in rows:
         by_individual.setdefault(individual, []).append((account_type, verification, pre_audit, number))
@@ -1239,6 +1268,38 @@ def benefits_on_a_paylist():
         is_deleted=False, paylist__is_deleted=False, benefit_consumption__isnull=False,
     ).exclude(paylist__status=PaylistStatus.REJECTED_AT_APPROVAL).exclude(
         returned_for_repayment() & ~carried_q()).values('benefit_consumption_id')
+
+
+def _count_per_payroll(payroll_benefits):
+    return dict(payroll_benefits.order_by().values('payroll_id').annotate(n=Count('benefit_id', distinct=True))
+                .values_list('payroll_id', 'n'))
+
+
+def _ready_resends(pending, held):
+    """{payroll_id: payees left that the Unapplied page re-sends (same provider), so Generate skips them}."""
+    from payroll.models import BenefitConsumption
+    from tasaf_payment.paa import hold_back
+    from tasaf_payment.unapplied import RESEND_ACTIONS, provider_changed, resend_origins
+    ids = list(PaylistItem.objects.filter(
+        benefit_consumption_id__in=pending.values('benefit_id'), is_deleted=False, status=PaylistItemStatus.UNAPPLIED,
+        **{f'json_ext__{UNAPPLIED_ACTION_KEY}__action__in': list(RESEND_ACTIONS)},
+    ).values_list('benefit_consumption_id', flat=True).distinct())
+    if not ids:
+        return {}
+    origins = resend_origins(ids)
+    counts = {}
+    for payroll_id in set(pending.filter(benefit_id__in=ids).values_list('payroll_id', flat=True)):
+        rows = BenefitConsumption.objects.filter(
+            id__in=pending.filter(payroll_id=payroll_id, benefit_id__in=ids).values('benefit_id'))
+        pairs, taken = [], set()
+        for fsp_type, _stored in PREVIEW_TARGETS[ALL_BATCH_TYPES]:
+            found = payable_pairs(rows, fsp_type, skip=taken)
+            taken.update(b.id for b, _ in found)
+            pairs += found
+        if payroll_id in held:
+            pairs, _ = hold_back(held[payroll_id], pairs)
+        counts[payroll_id] = sum(1 for b, a in pairs if b.id in origins and not provider_changed(origins[b.id], a))
+    return counts
 
 
 def not_on_a_paylist(benefits):

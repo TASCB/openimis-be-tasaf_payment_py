@@ -144,6 +144,14 @@ class PaymentAccount(HistoryBusinessModel):
         blank=True,
         related_name='payment_accounts',
     )
+    # Household of group_beneficiary, filled on save.
+    group = models.ForeignKey(
+        'individual.Group',
+        on_delete=models.DO_NOTHING,
+        null=True,
+        blank=True,
+        related_name='payment_accounts',
+    )
     account_number = models.CharField(max_length=50)
     account_name = models.CharField(max_length=255, blank=True, null=True)
     fsp_type = models.CharField(max_length=20)    # BANK or MOBILE
@@ -164,7 +172,8 @@ class PaymentAccount(HistoryBusinessModel):
         choices=ActiveCheckStatus.choices,
         default=ActiveCheckStatus.PENDING,
     )
-    is_primary = models.BooleanField(default=True)
+    # Default False: core's pre_save resets a falsy value to the default.
+    is_primary = models.BooleanField(default=False)
     contact_phone = models.CharField(max_length=20, null=True, blank=True)
     json_ext = models.JSONField(db_column='Json_ext', blank=True, default=dict)
 
@@ -182,12 +191,25 @@ class PaymentAccount(HistoryBusinessModel):
                 name='tasaf_pa_guard_idx',
             ),
         ]
+        constraints = [
+            models.UniqueConstraint(fields=['group'], condition=models.Q(is_primary=True, is_deleted=False),
+                                    name='tasaf_pa_one_primary_per_household'),
+        ]
 
     def save(self, *args, **kwargs):
+        self.group_id = self.household_id()
         if self.fsp_type == 'MOBILE':
             from tasaf_payment.msisdn import normalise
             self.account_number = normalise(self.account_number)
         return super().save(*args, **kwargs)
+
+    def household_id(self):
+        if not self.group_beneficiary_id:
+            return None
+        if type(self).group_beneficiary.is_cached(self) and self.group_beneficiary.id == self.group_beneficiary_id:
+            return self.group_beneficiary.group_id
+        from social_protection.models import GroupBeneficiary
+        return GroupBeneficiary.objects.filter(id=self.group_beneficiary_id).values_list('group_id', flat=True).first()
 
     def __str__(self):
         return f"{self.account_number} ({self.fsp_name}) [{self.get_verification_status_display()}]"

@@ -11,6 +11,7 @@ PREFIX = 'TSFBN'
 WIDTH = 10
 MAX_VALUE = 10 ** 17 - 1
 HHID_RE = re.compile(r'^P3-(\d{9})-(\d{8})$')
+HHID_DB_PATTERN = r'^P3-[0-9]{9}-[0-9]{8}$'
 PAYEE_CODE_RE = re.compile(r'^TSFBN([0-9A-Za-z]{10})$')
 _INDEX = {ch: i for i, ch in enumerate(ALPHABET)}
 
