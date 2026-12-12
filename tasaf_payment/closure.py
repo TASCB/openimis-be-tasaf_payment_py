@@ -102,14 +102,14 @@ def checklist(payment_cycle):
 
 def paa_held(payment_cycle):
     from payroll.models import BenefitConsumption, Payroll
-    from tasaf_payment.paa import held_benefits
+    from tasaf_payment.paa import held_queryset
     plans = (Payroll.objects.filter(payment_cycle=payment_cycle, is_deleted=False)
              .exclude(payment_plan__benefit_plan_id=None)
              .values_list('payment_plan__benefit_plan_id', flat=True).distinct())
-    ids = set()
+    held = Q(pk__in=[])
     for plan_id in plans:
-        ids.update(held_benefits(payment_cycle, plan_id))
-    return _count(BenefitConsumption.objects.filter(id__in=ids))
+        held |= Q(id__in=held_queryset(payment_cycle, plan_id).values('id'))
+    return _count(BenefitConsumption.objects.filter(held))
 
 
 def _event(closure, kind, user=None, note='', detail=None):

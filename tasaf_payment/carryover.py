@@ -80,22 +80,21 @@ def uncollected_by_beneficiary(payment_cycle, benefit_plan_id, payroll=None):
 
 def _add_held_by_paa(carry, previous, benefit_plan_id, payroll):
     """Payees the PAA district review kept out of the previous window: their benefit moves forward."""
-    from payroll.models import BenefitConsumption
-    from tasaf_payment.paa import held_benefits
+    from tasaf_payment.paa import held_queryset
 
-    held = held_benefits(previous, benefit_plan_id)
-    if not held:
-        return
-    benefits = list(BenefitConsumption.objects.filter(id__in=held))
-    targets = {(b.json_ext or {}).get(CARRIED_KEY, {}).get('payroll') for b in benefits} - {None}
+    held = held_queryset(previous, benefit_plan_id)
+    targets = {(ext or {}).get(CARRIED_KEY, {}).get('payroll')
+               for ext in held.filter(carried_q()).values_list('json_ext', flat=True)} - {None}
     live = _live_payroll_ids(targets) - ({str(payroll.id)} if payroll else set())
-    for benefit in benefits:
-        if (benefit.json_ext or {}).get(CARRIED_KEY, {}).get('payroll') in live:
+    seen = set()
+    for benefit in held.order_by('id').iterator(chunk_size=2000):
+        if benefit.id in seen or (benefit.json_ext or {}).get(CARRIED_KEY, {}).get('payroll') in live:
             continue
+        seen.add(benefit.id)
         amount = own_entitlement(benefit)
         if amount <= 0:
             continue
-        row = carry[held[benefit.id]]
+        row = carry[benefit._gb]
         row['amount'] += amount
         row['from'].append({'benefit': str(benefit.id), 'reason': 'PAA_REVIEW', 'cycle': previous.code,
                             'amount': float(amount)})

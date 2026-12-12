@@ -3,12 +3,15 @@ import logging
 from datetime import date, datetime, timezone
 
 from django.db import transaction
+from django.db.models import F, Q
 from django.utils.translation import gettext as _
 
 logger = logging.getLogger(__name__)
 
 DISTRICT = 'group__location__parent__parent_id'
 GB_DISTRICT = 'group_beneficiary__' + DISTRICT
+MEMBER = 'individual__groupindividuals__'
+HOUSEHOLD_GB = MEMBER + 'group__groupbeneficiary__'
 
 
 class PaaReviewError(ValueError):
@@ -68,26 +71,30 @@ def excluded_beneficiaries(payment_cycle_id):
                .values_list('group_beneficiary_id', flat=True))
 
 
-def held_benefits(payment_cycle, benefit_plan_id):
-    """{benefit_id: group_beneficiary_id} the review kept out of this cycle and nobody paid."""
-    from social_protection.models import GroupBeneficiary
+def held_queryset(payment_cycle, benefit_plan_id):
+    """Benefits the review kept out of this cycle and nobody paid, each with _gb: its household's beneficiary."""
+    from payroll.models import BenefitConsumption
+    from tasaf_payment.models import PAA_RELEASED, PaaDistrictReview, PaaReviewExclusion
     from tasaf_payment.services import not_on_a_paylist
     if not review_required(payment_cycle):
-        return {}
-    released = released_districts(payment_cycle.id)
-    excluded = excluded_beneficiaries(payment_cycle.id)
+        return BenefitConsumption.objects.none()
+    released = PaaDistrictReview.objects.filter(payment_cycle_id=payment_cycle.id, is_deleted=False,
+                                                status__in=PAA_RELEASED).values('district_id')
+    excluded = PaaReviewExclusion.objects.filter(review__payment_cycle_id=payment_cycle.id, is_deleted=False,
+                                                 review__is_deleted=False).values('group_beneficiary_id')
     benefits = not_on_a_paylist(_cycle_benefits(payment_cycle).filter(
         payrollbenefitconsumption__payroll__payment_plan__benefit_plan_id=benefit_plan_id))
-    by_individual = dict(benefits.values_list('individual_id', 'id'))
-    held = {}
-    for gb_id, individual_id, district in GroupBeneficiary.objects.filter(
-            benefit_plan_id=benefit_plan_id, is_deleted=False,
-            group__groupindividuals__individual_id__in=list(by_individual),
-            group__groupindividuals__is_deleted=False).values_list(
-            'id', 'group__groupindividuals__individual_id', DISTRICT):
-        if district not in released or gb_id in excluded:
-            held[by_individual[individual_id]] = gb_id
-    return held
+    return (benefits.filter(**{MEMBER + 'is_deleted': False, HOUSEHOLD_GB + 'benefit_plan_id': benefit_plan_id,
+                               HOUSEHOLD_GB + 'is_deleted': False})
+            .annotate(_gb=F(HOUSEHOLD_GB + 'id'), _district=F(MEMBER + DISTRICT))
+            .filter(Q(_district__isnull=True) | ~Q(_district__in=released) | Q(_gb__in=excluded)))
+
+
+def held_benefits(payment_cycle, benefit_plan_id):
+    """{benefit_id: group_beneficiary_id} the review kept out of this cycle and nobody paid."""
+    if not review_required(payment_cycle):
+        return {}
+    return dict(held_queryset(payment_cycle, benefit_plan_id).values_list('id', '_gb'))
 
 
 def _now():

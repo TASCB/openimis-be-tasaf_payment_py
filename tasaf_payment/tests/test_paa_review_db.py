@@ -62,8 +62,11 @@ class PaaReviewDbTest(TestCase):
         self.skipTest('no payable payee in the cycle')
 
     def test_without_the_setting_nothing_is_held(self):
+        from tasaf_payment.closure import paa_held
         with mock.patch.object(TasafPaymentConfig, 'paa_review_from', None):
             self.assertIsNone(Hold.of(self.cycle))
+            self.assertEqual(paa.held_benefits(self.cycle, None), {})
+            self.assertEqual(paa_held(self.cycle)['count'], 0)
 
     def test_one_review_per_district_and_none_twice(self):
         self.assertEqual({r.district_id for r in self.reviews}, paa.cycle_districts(self.cycle))
@@ -128,6 +131,47 @@ class PaaReviewDbTest(TestCase):
                         return_value=PaaDistrictReview.objects.filter(Q(pk__in=[]))):
             with self.assertRaises(PaaReviewError):
                 PaaReviewService(self.user).confirm(self.reviews[0].id, 'Mine')
+
+    def plan_and_household(self):
+        from payroll.models import Payroll
+        from social_protection.models import GroupBeneficiary
+        for plan in (Payroll.objects.filter(payment_cycle=self.cycle, is_deleted=False)
+                     .values_list('payment_plan__benefit_plan_id', flat=True).distinct()):
+            held = paa.held_benefits(self.cycle, plan)
+            if held:
+                benefit, gb_id = min(held.items(), key=lambda pair: str(pair[0]))
+                row = GroupBeneficiary.objects.filter(id=gb_id).values(
+                    'id', 'group__code', 'benefit_plan_id', paa.DISTRICT).first()
+                review = next(r for r in self.reviews if r.district_id == row[paa.DISTRICT])
+                return benefit, row, review
+        self.skipTest('every payee of the cycle is already on a paylist')
+
+    def test_held_benefits_follow_the_review_in_one_query(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from tasaf_payment.closure import paa_held
+        benefit, row, review = self.plan_and_household()
+        plan = row['benefit_plan_id']
+        with CaptureQueriesContext(connection) as queries:
+            held = paa.held_benefits(self.cycle, plan)
+        self.assertEqual(len(queries), 1)
+        self.assertEqual(held.get(benefit), row['id'])
+        before = paa_held(self.cycle)['count']
+        PaaReviewService(self.user).confirm(review.id, 'All checked')
+        held = paa.held_benefits(self.cycle, plan)
+        self.assertNotIn(benefit, held)
+        self.assertLess(paa_held(self.cycle)['count'], before)
+
+    def test_an_excluded_household_is_held_and_its_district_released(self):
+        benefit, row, review = self.plan_and_household()
+        PaaReviewService(self.user).confirm(review.id, '', [
+            {'hhid': row['group__code'], 'reason': 'Household moved away'}])
+        held = paa.held_benefits(self.cycle, row['benefit_plan_id'])
+        self.assertEqual(held.get(benefit), row['id'])
+        from social_protection.models import GroupBeneficiary
+        district = set(GroupBeneficiary.objects.filter(**{paa.DISTRICT: review.district_id})
+                       .values_list('id', flat=True))
+        self.assertEqual(set(held.values()) & district, {row['id']})
 
     def test_held_payees_are_carried_to_the_next_window(self):
         from payroll.models import Payroll
