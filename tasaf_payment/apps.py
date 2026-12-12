@@ -256,6 +256,9 @@ class TasafPaymentConfig(AppConfig):
         from tasaf_payment.closure import connect_signals
         connect_signals()
 
+        from tasaf_payment import current_user
+        current_user.connect_signals()
+
     @classmethod
     def __load_config(cls, cfg):
         for field in cfg:
