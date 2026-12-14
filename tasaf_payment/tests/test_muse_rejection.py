@@ -41,6 +41,11 @@ class ParseTest(SimpleTestCase):
         self.assertEqual(failures, [('MSISDN invalid', '255646379525')])
         self.assertEqual(leftover, 'something else entirely')
 
+    def test_duplicate_end_to_end_id_names_the_payee_by_its_reference(self):
+        failures, leftover = mr.parse('A record with end to end id of XP1111531004939 already exist in MUSE')
+        self.assertEqual(leftover, '')
+        self.assertEqual([(type(f).__name__, f.account) for f in failures], [('DuplicateFailure', 'XP1111531004939')])
+
     def test_empty(self):
         self.assertEqual(mr.parse(None), ([], ''))
 

@@ -22,6 +22,9 @@ gepg_unanswered = Signal()
 tips_answered = Signal()
 tips_unanswered = Signal()
 
+# kwargs: channel ('TIPS' | 'GEPG'), request, reason; the request's accounts went back to be sent again.
+verification_send_failed = Signal()
+
 
 def emit_muse_event(paylist, event, **details):
     if not muse_event.has_listeners():
@@ -98,6 +101,18 @@ def emit_tips_unanswered(request, hours):
         for receiver, result in tips_unanswered.send_robust(sender=None, request=request, hours=hours):
             if isinstance(result, Exception):
                 logger.warning("tips_unanswered receiver %s failed: %s", receiver, result)
+    transaction.on_commit(send)
+
+
+def emit_verification_send_failed(channel, request, reason):
+    if not verification_send_failed.has_listeners():
+        return
+
+    def send():
+        for receiver, result in verification_send_failed.send_robust(
+                sender=None, channel=channel, request=request, reason=reason):
+            if isinstance(result, Exception):
+                logger.warning("verification_send_failed receiver %s failed: %s", receiver, result)
     transaction.on_commit(send)
 
 

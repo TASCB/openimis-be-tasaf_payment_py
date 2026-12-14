@@ -196,6 +196,30 @@ class DisbursementDbTest(TestCase):
         from payroll.models import BenefitConsumption
         self.assertTrue(not_on_a_paylist(BenefitConsumption.objects.filter(id=item.benefit_consumption_id)).exists())
 
+    def test_household_named_by_the_signer_is_flagged_and_dropped_on_resubmit(self):
+        from tasaf_payment.disbursement import NAMED, DisbursementService, flagged_payees
+        disbursement = self.generate()
+        item = (PaylistItem.objects.filter(paylist__disbursement=disbursement, is_deleted=False)
+                .select_related('payment_account__group_beneficiary__group').first())
+        hhid = item.payment_account.group_beneficiary.group.code
+        self.sign(self.auditor, disbursement, approve=False, comment=f'Remove {hhid.lower()} please')
+        flagged = {f['uuid']: f['reasons'] for f in flagged_payees(disbursement)}
+        self.assertIn(NAMED, flagged[str(item.id)])
+        result = DisbursementService(self.maker).resubmit(disbursement.id, [item.id], 'Named by audit')
+        self.assertTrue(result['success'], result.get('error'))
+        disbursement.refresh_from_db()
+        self.assertEqual(disbursement.status, DisbursementStatus.PENDING_APPROVAL)
+        self.assertTrue(PaylistItem.objects.get(id=item.id).is_deleted)
+
+    def test_resubmit_that_would_empty_the_disbursement_removes_nobody(self):
+        from tasaf_payment.disbursement import DisbursementService, live_items
+        disbursement = self.generate()
+        self.sign(self.auditor, disbursement, approve=False, comment='Remove everyone')
+        uuids = list(live_items(disbursement).values_list('id', flat=True))
+        result = DisbursementService(self.maker).resubmit(disbursement.id, uuids, 'All of them')
+        self.assertEqual(result['error'], 'tasaf_payment.error.disbursement_empty')
+        self.assertEqual(live_items(disbursement).count(), len(uuids))
+
     def test_cancel_releases_every_benefit(self):
         from tasaf_payment.disbursement import DisbursementService
         disbursement = self.generate()

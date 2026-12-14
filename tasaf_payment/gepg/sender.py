@@ -105,9 +105,10 @@ class GepgVerificationSender:
         if problem:
             return {'success': False, 'count': 0, 'batches': 0, 'skipped': 0, 'error': problem}
         requests, skipped = self._claim(account_ids, after_change, before_first_payment)
-        sent, refused, errors = 0, 0, []
+        sent, refused, errors, references = 0, 0, [], []
         for request in requests:
             outcome = self.send(request)
+            references.append(request.acc_verif_id)
             if outcome is None:
                 sent += request.item_count
             else:
@@ -116,7 +117,7 @@ class GepgVerificationSender:
         logger.info("GePG verification: %d account(s) accepted in %d request(s), %d skipped, %d withdrawn, "
                     "%d failed", sent, len(requests) - len(errors), skipped, self.withdrawn, len(errors))
         return {'success': bool(sent) or not errors, 'count': sent, 'batches': len(requests) - len(errors),
-                'refused': refused, 'refused_batches': len(errors), 'skipped': skipped,
+                'refused': refused, 'refused_batches': len(errors), 'skipped': skipped, 'references': references,
                 'withdrawn': self.withdrawn, 'error': '; '.join(errors[:3]) or None}
 
     def _statuses(self, before_first_payment):
@@ -286,6 +287,8 @@ class GepgVerificationSender:
             request.save(update_fields=self.SEND_FIELDS)
             if not keep:
                 release_items(items, desc, self.user)
+                from tasaf_payment.events import emit_verification_send_failed
+                emit_verification_send_failed('GEPG', request, request.status_desc)
         logger.info("GePG verification %s -> %s %s", request.acc_verif_id, status, desc[:200])
         return None if keep else desc
 

@@ -73,6 +73,21 @@ class MuseRejectionDbTest(TestCase):
         self.assertEqual(PaylistItem.objects.get(id=self.flaky.id).status, PaylistItemStatus.PENDING)
         self.assertEqual(PaylistItem.objects.get(id=self.ok.id).status, PaylistItemStatus.PENDING)
 
+    def test_duplicate_end_to_end_id_withdraws_that_payee_to_case_management(self):
+        from case_management.models import FollowUpRemark
+        e2e = muse_message.end_to_end_id(self.bad)
+        account_status = self.bad.payment_account.verification_status
+        self.receive(f'A record with end to end id of {e2e} already exist in MUSE')
+        record = Paylist.objects.get(id=self.paylist.id).json_ext['muse_rejections'][0]
+        self.assertEqual((record['withdrawn'], record['needs_review']), (1, 0))
+        self.assertEqual(record['payees'][0]['class'], 'DUPLICATE')
+        item = PaylistItem.objects.get(id=self.bad.id)
+        self.assertEqual(item.status, PaylistItemStatus.WITHDRAWN)
+        self.assertEqual(item.payment_account.verification_status, account_status)
+        follow_up = FollowUpRemark.objects.get(paylist_item_id=self.bad.id)
+        self.assertIn('already paid', follow_up.remark)
+        self.assertEqual(PaylistItem.objects.get(id=self.ok.id).status, PaylistItemStatus.PENDING)
+
     def test_case_management_gets_a_follow_up(self):
         from case_management.models import FollowUpRemark
         self.receive()

@@ -2,7 +2,7 @@ from django.core.cache import cache
 
 KEY = 'tasaf.verification.outcome:{}'
 KEEP_SECONDS = 24 * 3600
-FIELDS = ('count', 'batches', 'refused', 'refused_batches', 'skipped', 'withdrawn', 'error', 'queued')
+FIELDS = ('count', 'batches', 'refused', 'refused_batches', 'skipped', 'withdrawn', 'error', 'queued', 'references')
 
 
 def remember(client_mutation_id, result):

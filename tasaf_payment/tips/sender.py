@@ -97,9 +97,10 @@ class TipsLookupSender:
         if problem:
             return {'success': False, 'count': 0, 'batches': 0, 'skipped': 0, 'error': problem}
         requests, skipped = self._claim(account_ids, after_change, before_first_payment)
-        sent, refused, errors = 0, 0, []
+        sent, refused, errors, references = 0, 0, [], []
         for request in requests:
             outcome = self.send(request)
+            references.append(request.msg_id)
             if outcome is None:
                 sent += request.item_count
             else:
@@ -109,6 +110,7 @@ class TipsLookupSender:
                     len(requests) - len(errors), skipped, len(errors))
         return {'success': bool(sent) or not errors, 'count': sent, 'batches': len(requests) - len(errors),
                 'refused': refused, 'refused_batches': len(errors), 'skipped': skipped, 'withdrawn': 0,
+                'references': references,
                 'error': '; '.join(errors[:3]) or None}
 
     def _accounts(self, account_ids, before_first_payment, lock):
@@ -263,6 +265,8 @@ class TipsLookupSender:
             request.save(update_fields=self.SEND_FIELDS)
             if not keep:
                 release_items(items, desc, self.user)
+                from tasaf_payment.events import emit_verification_send_failed
+                emit_verification_send_failed('TIPS', request, request.status_desc)
         logger.info("TIPS lookup %s -> %s %s", request.msg_id, status, desc[:200])
         return None if keep else desc
 

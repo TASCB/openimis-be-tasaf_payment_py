@@ -289,6 +289,12 @@ class Query(graphene.ObjectType):
         disbursement_id=graphene.UUID(required=True),
         description="A disbursement's payees per channel and FSP, in the Reports FSP-summary layout.",
     )
+    disbursement_flagged_payees = graphene.Field(
+        graphene.JSONString,
+        disbursement_id=graphene.UUID(required=True),
+        description="Payees a returned disbursement should drop: named by the signer, repeated households, "
+                    "shared accounts.",
+    )
     disbursement_export = graphene.String(
         disbursement_id=graphene.UUID(required=True),
         description="Every payee of a disbursement as CSV; returns the export name for core's fetch_export.",
@@ -403,6 +409,7 @@ class Query(graphene.ObjectType):
     gepg_verification_requests = graphene.Field(graphene.JSONString, status=graphene.String(),
                                                 offset=graphene.Int(), limit=graphene.Int(), fsp=graphene.String())
     verification_outcome = graphene.Field(graphene.JSONString, client_mutation_id=graphene.String(required=True))
+    verification_route = graphene.String()
     tips_settings = graphene.Field(graphene.JSONString)
     tips_readiness = graphene.Field(graphene.JSONString)
     tips_lookup_requests = graphene.Field(graphene.JSONString, status=graphene.String(), offset=graphene.Int(),
@@ -966,6 +973,12 @@ class Query(graphene.ObjectType):
         return GepgSettingsGQLType(date_updated=s.date_updated, environment=s.environment,
                                    **{f: getattr(s, f) for f in ALL_FIELDS})
 
+    def resolve_verification_route(self, info, **kwargs):
+        # Which provider checks account names (GEPG or TIPS), for the Verification page's wording.
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_payment_account_search_perms)
+        from tasaf_payment.tips.setup import route
+        return route()
+
     def resolve_tips_settings(self, info, **kwargs):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_muse_settings_search_perms)
         from tasaf_payment.tips.setup import ALL_FIELDS, get_settings
@@ -1256,6 +1269,13 @@ class Query(graphene.ObjectType):
         from tasaf_payment.disbursement import report
         disbursement, items = Query._disbursement_items(info, disbursement_id)
         return report(disbursement, items) if disbursement else None
+
+    def resolve_disbursement_flagged_payees(self, info, disbursement_id, **kwargs):
+        from tasaf_payment.disbursement import flagged_payees
+        from tasaf_payment.models import Disbursement
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_generate_paylist_perms)
+        disbursement = Disbursement.objects.filter(id=disbursement_id, is_deleted=False).first()
+        return flagged_payees(disbursement) if disbursement else []
 
     def resolve_disbursement_export(self, info, disbursement_id, **kwargs):
         from tasaf_payment.reports import export_paylist_items

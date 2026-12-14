@@ -62,6 +62,19 @@ class TipsLookupDbTest(TestCase):
             response = TipsMessageView.as_view()(http)
         return json.loads(response.content)
 
+    def test_a_refused_send_raises_send_failed_and_reports_its_reference(self):
+        refused = {'published': True, 'ok': False, 'status_code': 400, 'request_id': 'R2', 'error': '[802]'}
+        with mock.patch('tasaf_payment.events.emit_verification_send_failed') as emitted:
+            result, _producer = self.dispatch(refused)
+        request = TipsLookupRequest.objects.get()
+        emitted.assert_called_once_with('TIPS', request, request.status_desc)
+        self.assertEqual(result['references'], [request.msg_id])
+
+    def test_an_accepted_send_raises_no_send_failed(self):
+        with mock.patch('tasaf_payment.events.emit_verification_send_failed') as emitted:
+            self.dispatch(OK)
+        emitted.assert_not_called()
+
     def test_batches_made_in_the_same_second_get_distinct_msg_ids(self):
         with mock.patch('tasaf_payment.tips.sender._config',
                         side_effect=lambda name, default=None: 1 if name == 'tips_bulk_max_rows' else default), \

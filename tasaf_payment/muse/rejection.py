@@ -10,7 +10,7 @@ from tasaf_payment.msisdn import normalise
 
 logger = logging.getLogger(__name__)
 
-DATA, TRANSIENT, UNKNOWN = 'DATA', 'TRANSIENT', 'UNKNOWN'
+DATA, TRANSIENT, UNKNOWN, DUPLICATE = 'DATA', 'TRANSIENT', 'UNKNOWN', 'DUPLICATE'
 WITHDRAWN, KEPT, NEEDS_REVIEW = 'WITHDRAWN', 'KEPT', 'NEEDS_REVIEW'
 
 ENTRY_RE = re.compile(
@@ -19,7 +19,15 @@ ENTRY_RE = re.compile(
 # "Mobile number 2556… is not valid for mobile operator VODACOM"
 INLINE_MSISDN_RE = re.compile(r'(?<![0-9A-Za-z])(?:255|0)[67]\d{8}(?![0-9A-Za-z])')
 
+# "A record with end to end id of XP1111531004939 already exist in MUSE": names the payee, not the account.
+DUPLICATE_RE = re.compile(r'end\s+to\s+end\s+id\s+(?:of\s+)?(?P<e2e>[0-9A-Za-z]{6,35})\s+already\s+exists?\b', re.I)
+
 Failure = namedtuple('Failure', 'reason account')
+
+
+class DuplicateFailure(Failure):
+    """`account` holds the payee's end-to-end id."""
+    __slots__ = ()
 
 
 def parse(status_desc):
@@ -33,6 +41,10 @@ def parse(status_desc):
         pos = match.end()
     unread = []
     for chunk in (c.strip() for c in text[pos:].split(', ')):
+        duplicate = DUPLICATE_RE.search(chunk)
+        if duplicate:
+            failures.append(DuplicateFailure(chunk.rstrip('.').strip(), duplicate['e2e']))
+            continue
         numbers = INLINE_MSISDN_RE.findall(chunk)
         if len(numbers) == 1:
             failures.append(Failure(chunk.rstrip('.').strip(), numbers[0]))
@@ -75,17 +87,27 @@ def handle_batch_rejection(paylist, status_desc):
     failures, leftover = parse(status_desc)
     user = inbound_audit_user(paylist)
     pending = list(paylist.items.filter(is_deleted=False, status=PaylistItemStatus.PENDING)
-                   .select_related('payment_account__group_beneficiary__group'))
-    by_account = {}
+                   .select_related('payment_account__group_beneficiary__group', 'benefit_consumption'))
+    by_account, by_e2e = {}, {}
     for item in pending:
         by_account.setdefault(_account_key(item.payment_account.account_number), []).append(item)
+    if any(isinstance(f, DuplicateFailure) for f in failures):
+        for item in pending:
+            by_e2e.setdefault(muse_message.end_to_end_id(item).upper(), []).append(item)
 
     rows, named = [], set()
     limit = _transient_limit()
     for failure in failures:
-        failure_class = classify(failure.reason)
-        matches = by_account.get(_account_key(failure.account), [])
-        row = {'account': failure.account, 'reason': failure.reason, 'class': failure_class}
+        if isinstance(failure, DuplicateFailure):
+            failure_class = DUPLICATE
+            matches = by_e2e.get(failure.account.upper(), [])
+            account = matches[0].payment_account.account_number if len(matches) == 1 else failure.account
+            row = {'account': account, 'end_to_end_id': failure.account, 'reason': failure.reason,
+                   'class': failure_class}
+        else:
+            failure_class = classify(failure.reason)
+            matches = by_account.get(_account_key(failure.account), [])
+            row = {'account': failure.account, 'reason': failure.reason, 'class': failure_class}
         if len(matches) != 1:
             row['action'] = NEEDS_REVIEW
             row['note'] = ('not a pending payee on this paylist' if not matches
@@ -212,6 +234,12 @@ def withdraw_item(item, reason, failure_class, paylist, user):
     ext['withdrawn_at'] = datetime.now(tz=timezone.utc).isoformat()
     item.json_ext = ext
     item.save(user=user)
+    if failure_class == DUPLICATE:
+        follow_up = _open_follow_up(item, reason, paylist, user, duplicate=True)
+        if follow_up:
+            item.json_ext = {**(item.json_ext or {}), 'follow_up_id': str(follow_up)}
+            item.save(user=user)
+        return follow_up
     return flag_returned_account(item, reason, failure_class, paylist, user)
 
 
@@ -224,7 +252,8 @@ def flag_returned_account(item, reason, failure_class, paylist, user):
     account_ext = dict(account.json_ext or {})
     key = 'muse_unapplied' if failure_class == 'UNAPPLIED' else 'muse_rejection'
     account_ext[key] = {'reason': reason, 'class': failure_class,
-                        'batch': paylist.muse_batch_reference, 'msg_id': paylist.muse_msg_id}
+                        'batch': paylist.muse_batch_reference, 'msg_id': paylist.muse_msg_id,
+                        'at': datetime.now(tz=timezone.utc).isoformat()}
     account.json_ext = account_ext
     account.save(user=user)
     follow_up = _open_follow_up(item, reason, paylist, user, unapplied=failure_class == 'UNAPPLIED')
@@ -323,7 +352,7 @@ def _open_data_follow_up(item, problem, paylist, user):
     return (result.get('data') or {}).get('id')
 
 
-def _open_follow_up(item, reason, paylist, user, unapplied=False):
+def _open_follow_up(item, reason, paylist, user, unapplied=False, duplicate=False):
     try:
         from case_management.services import FollowUpService
     except ImportError:
@@ -332,7 +361,12 @@ def _open_follow_up(item, reason, paylist, user, unapplied=False):
     if not group:
         logger.warning("Returned payee %s has no household; no follow-up opened", item.uuid)
         return None
-    if unapplied:
+    if duplicate:
+        remark = (f"MUSE rejected payment batch {paylist.muse_batch_reference} "
+                  f"(attempt {muse_message.attempt(paylist)}): {reason}. The payment was taken out of the "
+                  f"batch. Check whether the household was already paid with this reference before paying "
+                  f"it again on a new paylist.")
+    elif unapplied:
         remark = (f"MUSE returned the payment on batch {paylist.muse_batch_reference} unapplied: "
                   f"{reason} for {item.payment_account.account_number}. "
                   f"Correct the payment details; it is then paid on a new paylist.")

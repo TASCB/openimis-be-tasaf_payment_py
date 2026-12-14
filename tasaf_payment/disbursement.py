@@ -1,4 +1,5 @@
 import logging
+import re
 import uuid
 from datetime import datetime, timezone
 
@@ -28,6 +29,40 @@ def latest_request(disbursement, statuses=None):
     if statuses:
         qs = qs.filter(status__in=statuses)
     return qs.select_related('flow').order_by('-date_created').first()
+
+
+HHID_IN_TEXT = re.compile(r'P3-\d{9}-\d{8}', re.I)
+NAMED, DUPLICATE_HOUSEHOLD, SHARED_ACCOUNT = 'NAMED_BY_SIGNER', 'DUPLICATE_HOUSEHOLD', 'SHARED_ACCOUNT'
+
+
+def flagged_payees(disbursement):
+    """Pending payees a returned disbursement should drop: households the signer named in the comment,
+    a household's second and later rows, and accounts shared by different households."""
+    from tasaf_payment.models import PaylistItemStatus
+    comment = ((disbursement.json_ext or {}).get('returned') or {}).get('comment') or ''
+    named = {h.upper() for h in HHID_IN_TEXT.findall(comment)}
+    rows = list(live_items(disbursement).filter(status=PaylistItemStatus.PENDING).order_by('id').values_list(
+        'id', 'amount', 'payment_account__account_number', 'payment_account__fsp_name',
+        'payment_account__group_beneficiary__group__code'))
+    first_of_household, households_per_account = {}, {}
+    for item_id, _amount, account, _fsp, hhid in rows:
+        if hhid:
+            first_of_household.setdefault(hhid, item_id)
+        households_per_account.setdefault(account, set()).add(hhid or '')
+    out = []
+    for item_id, amount, account, fsp, hhid in rows:
+        hhid = hhid or ''
+        reasons = []
+        if hhid.upper() in named:
+            reasons.append(NAMED)
+        if hhid and first_of_household[hhid] != item_id:
+            reasons.append(DUPLICATE_HOUSEHOLD)
+        if len(households_per_account[account]) > 1:
+            reasons.append(SHARED_ACCOUNT)
+        if reasons:
+            out.append({'uuid': str(item_id), 'hhid': hhid, 'account': account, 'fsp': fsp, 'amount': str(amount),
+                        'reasons': reasons})
+    return out
 
 
 def live_items(disbursement):
@@ -200,13 +235,19 @@ class DisbursementService:
             return None, _("tasaf_payment.error.cycle_closed")
         return disbursement, None
 
-    def resubmit(self, disbursement_id):
+    def resubmit(self, disbursement_id, item_uuids=None, reason=None):
         from tasaf_payment.models import PaylistItemStatus
         with transaction.atomic():
             disbursement, error = self._returned(disbursement_id)
             if error:
                 return {'success': False, 'error': error}
+            if item_uuids:
+                _removed, error = self._remove(disbursement, item_uuids, reason)
+                if error:
+                    transaction.set_rollback(True)
+                    return {'success': False, 'error': error}
             if not live_items(disbursement).filter(status=PaylistItemStatus.PENDING).exists():
+                transaction.set_rollback(True)
                 return {'success': False, 'error': _("tasaf_payment.error.disbursement_empty")}
             _close_request(disbursement)
             try:
@@ -236,30 +277,36 @@ class DisbursementService:
         return {'success': True, 'error': None}
 
     def remove_payees(self, disbursement_id, item_uuids, reason=None):
-        from tasaf_payment.models import PaylistItem, PaylistItemStatus, PaylistStatus
         with transaction.atomic():
             disbursement, error = self._returned(disbursement_id)
             if error:
                 return {'success': False, 'error': error}
-            if len(item_uuids or []) > MAX_REMOVE:
-                return {'success': False, 'error': _("tasaf_payment.error.too_many_payees_to_remove")}
-            items = list(PaylistItem.objects.filter(
-                id__in=item_uuids or [], paylist__disbursement=disbursement, is_deleted=False,
-                status=PaylistItemStatus.PENDING))
-            if not items:
-                return {'success': False, 'error': _("tasaf_payment.error.no_payees_to_remove")}
-            note = {'removed_from_disbursement': {'by': self.user.username, 'at': _now().isoformat(),
-                                                  'reason': reason or ''}}
-            for item in items:
-                item.json_ext = {**(item.json_ext or {}), **note}
-                item.is_deleted = True
-                item.save(user=self.user)
-            for paylist in disbursement.paylists.filter(is_deleted=False, status=PaylistStatus.PENDING_APPROVAL):
-                if not paylist.items.filter(is_deleted=False).exists():
-                    paylist.status = PaylistStatus.REJECTED_AT_APPROVAL
-                    paylist.save(user=self.user)
+            removed, error = self._remove(disbursement, item_uuids, reason)
+            if error:
+                return {'success': False, 'error': error}
+        return {'success': True, 'error': None, 'removed': removed}
+
+    def _remove(self, disbursement, item_uuids, reason):
+        from tasaf_payment.models import PaylistItem, PaylistItemStatus, PaylistStatus
+        if len(item_uuids or []) > MAX_REMOVE:
+            return 0, _("tasaf_payment.error.too_many_payees_to_remove")
+        items = list(PaylistItem.objects.filter(
+            id__in=item_uuids or [], paylist__disbursement=disbursement, is_deleted=False,
+            status=PaylistItemStatus.PENDING))
+        if not items:
+            return 0, _("tasaf_payment.error.no_payees_to_remove")
+        note = {'removed_from_disbursement': {'by': self.user.username, 'at': _now().isoformat(),
+                                              'reason': reason or ''}}
+        for item in items:
+            item.json_ext = {**(item.json_ext or {}), **note}
+            item.is_deleted = True
+            item.save(user=self.user)
+        for paylist in disbursement.paylists.filter(is_deleted=False, status=PaylistStatus.PENDING_APPROVAL):
+            if not paylist.items.filter(is_deleted=False).exists():
+                paylist.status = PaylistStatus.REJECTED_AT_APPROVAL
+                paylist.save(user=self.user)
         logger.info("disbursement %s: %d payee(s) removed by %s", disbursement.code, len(items), self.user.username)
-        return {'success': True, 'error': None, 'removed': len(items)}
+        return len(items), None
 
 
 def _close_request(disbursement):

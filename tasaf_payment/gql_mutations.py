@@ -487,10 +487,10 @@ class ResubmitDisbursementMutation(_DisbursementAction, BaseMutation):
 
     @staticmethod
     def _run(service, data):
-        return service.resubmit(data['disbursement_id'])
+        return service.resubmit(data['disbursement_id'], data.get('item_uuids'), data.get('reason'))
 
     class Input(DisbursementInputType):
-        pass
+        item_uuids = graphene.List(graphene.UUID, required=False)
 
 
 class CancelDisbursementMutation(_DisbursementAction, BaseMutation):
