@@ -103,6 +103,7 @@ class RunBatchPreAuditInputType(OpenIMISMutation.Input):
     rerun           = graphene.Boolean(required=False)
     account_uuids   = graphene.List(graphene.UUID, required=False)
     all_households  = graphene.Boolean(required=False)
+    payment_cycle_id = graphene.UUID(required=False)
 
 
 class GeneratePaylistInputType(OpenIMISMutation.Input):
@@ -343,6 +344,7 @@ class RunBatchPreAuditMutation(BaseMutation):
             data.get('location_id'),
             data.get('account_uuids'),
             data.get('all_households'),
+            data.get('payment_cycle_id'),
         ])
         if not has_filter:
             raise ValidationError(
@@ -363,6 +365,8 @@ class RunBatchPreAuditMutation(BaseMutation):
             filters['location_id'] = int(data['location_id'])
         if data.get('rerun'):
             filters['rerun'] = bool(data['rerun'])
+        if data.get('payment_cycle_id'):
+            filters['payment_cycle_id'] = str(data['payment_cycle_id'])
         if data.get('account_uuids'):
             filters['account_uuids'] = [str(u) for u in data['account_uuids']]
         result = BatchPreAuditService(user).dispatch(filters)

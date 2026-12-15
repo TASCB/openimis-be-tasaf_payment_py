@@ -108,6 +108,38 @@ class PayrollsToGenerateDbTest(TestCase):
                 self.listed()
         self.assertLessEqual(len(queries), 3)
 
+    def test_amount_left_is_the_total_of_payees_not_on_a_paylist(self):
+        from django.db.models import Sum
+        from payroll.models import BenefitConsumption
+        row = self.listed()[self.payroll_id]
+        on_paylist = PaylistItem.objects.filter(paylist__payroll_id=self.payroll_id).exclude(
+            paylist__status=PaylistStatus.REJECTED_AT_APPROVAL).values('benefit_consumption_id')
+        expected = (BenefitConsumption.objects.filter(
+            payrollbenefitconsumption__payroll_id=self.payroll_id, payrollbenefitconsumption__is_deleted=False,
+            status='ACCEPTED', is_deleted=False).exclude(id__in=on_paylist)
+            .aggregate(total=Sum('amount'))['total'])
+        self.assertEqual(row['amount_left'], str(expected or 0))
+
+    def test_batch_pre_audit_for_a_window_takes_only_its_households(self):
+        from payroll.models import Payroll
+        from tasaf_payment.tasks import build_pre_audit_queryset
+        cycle_id = Payroll.objects.get(id=self.payroll_id).payment_cycle_id
+        if not cycle_id:
+            self.skipTest('needs a payroll in a payment window')
+        inside = self.items[0].payment_account
+        outside = (PaymentAccount.objects.filter(is_deleted=False, verification_status=VerificationStatus.VERIFIED)
+                   .exclude(group_beneficiary__group_id__in=[i.payment_account.group_beneficiary.group_id
+                                                             for i in self.items]).first())
+        ids = [inside.id] + ([outside.id] if outside else [])
+        PaymentAccount.objects.filter(id__in=ids).update(pre_audit_status=PreAuditStatus.PENDING)
+        picked = set(build_pre_audit_queryset({'payment_cycle_id': str(cycle_id)}).values_list('id', flat=True))
+        self.assertIn(inside.id, picked)
+        if outside and outside.group_beneficiary.group_id not in self.households_in(cycle_id):
+            self.assertNotIn(outside.id, picked)
+
+    def households_in(self, cycle_id):
+        from tasaf_payment.window import window_payments
+        return set(window_payments(cycle_id).values_list('household', flat=True))
 
 class PayablePairsDbTest(TestCase):
     setUp = PayrollsToGenerateDbTest.setUp

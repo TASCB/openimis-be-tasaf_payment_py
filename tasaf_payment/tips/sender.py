@@ -139,7 +139,7 @@ class TipsLookupSender:
         return groups, skipped
 
     def _claim(self, account_ids, after_change, before_first_payment=False):
-        from tasaf_payment.models import PreAuditStatus, TipsLookupItem, TipsLookupRequest, VerificationStatus
+        from tasaf_payment.models import PreAuditStatus, TipsLookupItem, VerificationStatus
         from tasaf_payment.services import recipient_name
 
         size = max(1, int(_config('tips_bulk_max_rows', 1000)))

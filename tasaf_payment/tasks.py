@@ -108,6 +108,11 @@ def build_pre_audit_queryset(filters: dict):
     if filters.get('location_id'):
         qs = qs.filter(location_descendants_q(filters['location_id']))
 
+    if filters.get('payment_cycle_id'):
+        from tasaf_payment.window import window_payments
+        households = window_payments(filters['payment_cycle_id']).values('household')
+        qs = qs.filter(group_beneficiary__group_id__in=households)
+
     return qs
 
 

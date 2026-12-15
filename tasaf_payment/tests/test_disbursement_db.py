@@ -157,7 +157,7 @@ class DisbursementDbTest(TestCase):
         self.assertEqual(disbursement.status, DisbursementStatus.PENDING_APPROVAL)
 
     def test_a_payment_approver_without_the_signer_role_cannot_sign(self):
-        from core.models import Role, UserRole
+        from core.models import UserRole
         disbursement = self.generate()
         self.sign(self.auditor, disbursement)
         UserRole.objects.filter(user=self.dp.i_user, role__name=SIGNERS[0]).delete()

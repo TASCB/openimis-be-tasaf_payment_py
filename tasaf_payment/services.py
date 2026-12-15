@@ -785,7 +785,10 @@ class PaylistService:
             payroll_id__in=[p.id for p in payrolls], is_deleted=False,
             benefit__status=BenefitConsumptionStatus.ACCEPTED, benefit__is_deleted=False,
         ).filter(~Exists(benefits_on_a_paylist().filter(benefit_consumption_id=OuterRef('benefit_id'))))
-        left = _count_per_payroll(pending)
+        totals = list(pending.order_by().values('payroll_id').annotate(
+            n=Count('benefit_id', distinct=True), total=Sum('benefit__amount')))
+        left = {t['payroll_id']: t['n'] for t in totals}
+        amount_left = {t['payroll_id']: t['total'] for t in totals}
         individual = OuterRef('benefit__individual_id')
         held = {p.id: p.payment_cycle for p in payrolls if left.get(p.id) and review_required(p.payment_cycle)}
         ready = _count_per_payroll(pending.exclude(payroll_id__in=list(held)).filter(eligible_account_exists(individual)))
@@ -802,6 +805,8 @@ class PaylistService:
             cycle = payroll.payment_cycle
             out.append({'id': str(payroll.id), 'name': payroll.name, 'payees_left': left[payroll.id],
                         'ready': max(ready.get(payroll.id, 0), 0),
+                        'amount_left': str(amount_left.get(payroll.id) or 0),
+                        'channel': payroll.payment_method or None,
                         'payment_cycle_id': str(cycle.id) if cycle else None,
                         'payment_cycle_code': getattr(cycle, 'code', None)})
         return out
