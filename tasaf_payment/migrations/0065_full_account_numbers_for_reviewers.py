@@ -1,7 +1,7 @@
 from django.db import migrations
 
 VIEW_MASKED = 900101
-ROLES = ('Finance Manager (Reviewer)', 'PSSN Coordinator')
+ROLES = ('E-Payment Coordinator', 'Finance Manager (Reviewer)', 'PSSN Coordinator')
 
 
 def grant(apps, schema_editor):

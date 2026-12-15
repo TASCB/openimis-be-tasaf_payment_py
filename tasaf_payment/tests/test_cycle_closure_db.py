@@ -24,8 +24,8 @@ class CycleClosureDbTest(TestCase):
             self.skipTest('needs a paylist in a payment cycle and the tz_maker / tz_finance users')
         self.paylist, self.cycle = paylist, paylist.payment_cycle
         PaymentCycleClosure.objects.filter(payment_cycle=self.cycle).delete()
-        _give_role(self.maker, 'Disbursement Maker')
-        _give_role(self.finance, 'Finance Manager (Reviewer)')
+        _give_role(self.maker, 'E-Payment Officer')
+        _give_role(self.finance, 'E-Payment Coordinator')
 
     def request_close(self, check=CLEAR, note='All payments settled'):
         with mock.patch('tasaf_payment.closure.checklist', return_value=check):
