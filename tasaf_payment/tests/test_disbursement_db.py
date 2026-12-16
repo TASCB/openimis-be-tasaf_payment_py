@@ -145,6 +145,18 @@ class DisbursementDbTest(TestCase):
         self.assertEqual(disbursement.status, DisbursementStatus.APPROVED)
         self.assertEqual(set(disbursement.paylists.values_list('status', flat=True)), {PaylistStatus.APPROVED})
 
+    def test_the_last_signature_tells_the_submitter(self):
+        from unittest import mock
+        disbursement = self.generate()
+        with mock.patch('tasaf_payment.events.emit_disbursement_event') as emit:
+            for user in (self.auditor, self.dp, self.ed):
+                self.sign(user, disbursement)
+            emit.assert_not_called()
+            self.sign(self.dfa, disbursement)
+        emit.assert_called_once()
+        self.assertEqual(emit.call_args.args[1], 'approved')
+        self.assertEqual(emit.call_args.kwargs['paylists'], disbursement.paylists.count())
+
     def test_each_step_is_its_signer_roles_only(self):
         disbursement = self.generate()
         self.assertFalse(self.sign(self.dp, disbursement)['success'])

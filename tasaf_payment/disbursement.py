@@ -353,14 +353,18 @@ def on_approval_finalized(**kwargs):
         user = getattr(kwargs.get('cls_'), 'user', None) or inbound_audit_user(disbursement)
         decision = data.get('decision')
         if decision == 'APPROVED':
+            from tasaf_payment.events import emit_disbursement_event
             now = _now()
+            approved = 0
             for paylist in disbursement.paylists.filter(is_deleted=False, status=PaylistStatus.PENDING_APPROVAL):
                 paylist.status = PaylistStatus.APPROVED
                 paylist.approved_at = now
                 paylist.save(user=user)
+                approved += 1
             disbursement.status = DisbursementStatus.APPROVED
             disbursement.approved_at = now
             disbursement.save(user=user)
+            emit_disbursement_event(disbursement, 'approved', paylists=approved)
             logger.info("disbursement %s approved; its paylists can be submitted", disbursement.code)
         elif decision in ('REJECTED', 'CANCELLED'):
             _mark_returned(disbursement, req, user)

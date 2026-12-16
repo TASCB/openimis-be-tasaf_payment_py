@@ -155,3 +155,19 @@ def emit_unapplied_bulk_done(user, result):
             if isinstance(outcome, Exception):
                 logger.warning("unapplied_bulk_done receiver %s failed: %s", receiver, outcome)
     transaction.on_commit(send)
+
+
+# kwargs: disbursement, event ('approved'), paylists (how many are ready to submit)
+disbursement_event = Signal()
+
+
+def emit_disbursement_event(disbursement, event, **details):
+    if not disbursement_event.has_listeners():
+        return
+
+    def send():
+        for receiver, result in disbursement_event.send_robust(sender=None, disbursement=disbursement,
+                                                               event=event, **details):
+            if isinstance(result, Exception):
+                logger.warning("disbursement_event receiver %s failed: %s", receiver, result)
+    transaction.on_commit(send)
