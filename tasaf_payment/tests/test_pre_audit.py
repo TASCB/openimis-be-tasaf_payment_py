@@ -33,3 +33,11 @@ class RunPreAuditTest(TestCase):
         account = PaymentAccount.objects.get(id=self.account.id)
         self.assertEqual(account.pre_audit_status, PreAuditStatus.PASSED)
         self.assertNotIn('pre_audit_failures', account.json_ext)
+
+    def test_the_run_leaves_its_counts_for_the_page(self):
+        from tasaf_payment.gql_mutations import RunPreAuditMutation
+        from tasaf_payment.services import recall_pre_audit_outcome
+        with mock.patch.object(PreAuditService, '_check_account', return_value=['NOT_PRIMARY']):
+            RunPreAuditMutation._mutate(self.user, client_mutation_id='pre-audit-outcome-test',
+                                        account_uuids=[self.account.uuid])
+        self.assertEqual(recall_pre_audit_outcome('pre-audit-outcome-test'), {'passed': 0, 'failed': 1})

@@ -314,13 +314,14 @@ class RunPreAuditMutation(BaseMutation):
 
     @classmethod
     def _mutate(cls, user, **data):
-        from tasaf_payment.services import PreAuditService
-        data.pop('client_mutation_id', None)
+        from tasaf_payment.services import PreAuditService, remember_pre_audit_outcome
+        client_mutation_id = data.pop('client_mutation_id', None)
         data.pop('client_mutation_label', None)
         account_ids = _resolve_account_ids(data.get('account_uuids', []))
         result = PreAuditService(user).run_pre_audit(account_ids)
         if not result.get('success'):
             raise Exception(result.get('error') or result.get('detail') or 'Pre-audit failed')
+        remember_pre_audit_outcome(client_mutation_id, result)
 
     class Input(RunPreAuditInputType):
         pass

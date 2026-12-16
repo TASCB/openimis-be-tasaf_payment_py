@@ -378,6 +378,21 @@ class ManualApprovalService:
             )
 
 
+PRE_AUDIT_OUTCOME_KEY = 'tasaf.pre_audit.outcome:{}'
+
+
+def remember_pre_audit_outcome(client_mutation_id, result):
+    from django.core.cache import cache
+    if client_mutation_id:
+        cache.set(PRE_AUDIT_OUTCOME_KEY.format(client_mutation_id),
+                  {'passed': result.get('passed', 0), 'failed': result.get('failed', 0)}, 24 * 3600)
+
+
+def recall_pre_audit_outcome(client_mutation_id):
+    from django.core.cache import cache
+    return cache.get(PRE_AUDIT_OUTCOME_KEY.format(client_mutation_id)) if client_mutation_id else None
+
+
 class PreAuditService:
     """Pre-audit and claims validation checks for verified accounts."""
 

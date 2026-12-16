@@ -409,6 +409,7 @@ class Query(graphene.ObjectType):
     gepg_verification_requests = graphene.Field(graphene.JSONString, status=graphene.String(),
                                                 offset=graphene.Int(), limit=graphene.Int(), fsp=graphene.String())
     verification_outcome = graphene.Field(graphene.JSONString, client_mutation_id=graphene.String(required=True))
+    pre_audit_outcome = graphene.Field(graphene.JSONString, client_mutation_id=graphene.String(required=True))
     verification_route = graphene.String()
     tips_settings = graphene.Field(graphene.JSONString)
     tips_readiness = graphene.Field(graphene.JSONString)
@@ -1155,6 +1156,11 @@ class Query(graphene.ObjectType):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_run_verification_perms)
         from tasaf_payment.gepg import outcome
         return outcome.recall(client_mutation_id)
+
+    def resolve_pre_audit_outcome(self, info, client_mutation_id, **kwargs):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_run_pre_audit_perms)
+        from tasaf_payment.services import recall_pre_audit_outcome
+        return recall_pre_audit_outcome(client_mutation_id)
 
     def resolve_gepg_verification_requests(self, info, status=None, offset=0, limit=None, fsp=None, **kwargs):
         Query._check_any_permission(info.context.user, [
