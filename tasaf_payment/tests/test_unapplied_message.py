@@ -38,6 +38,21 @@ class UnappliedMessageTest(SimpleTestCase):
         self.assertEqual(len(long_id), MAX_ID)
         self.assertTrue(long_id.endswith('R2'))
 
+    def test_long_codes_with_a_suffix_stay_distinct(self):
+        import re
+        from unittest import mock
+        from tasaf_payment.apps import TasafPaymentConfig
+        from tasaf_payment.unapplied import _fresh_id
+        codes = [f'XP16071350{n:05d}' for n in range(2000)]
+        with mock.patch.object(TasafPaymentConfig, 'muse_end_to_end_suffix', 'U1'):
+            ids = [_fresh_id(c, set()) for c in codes]
+            again = [_fresh_id(c, set()) for c in codes]
+            resends = {new_id(c, 1) for c in codes}
+        self.assertEqual(len(set(ids)), len(codes))
+        self.assertEqual(ids, again)
+        self.assertEqual(len(resends), len(codes))
+        self.assertTrue(all(len(i) <= MAX_ID and i.endswith('U1') and re.fullmatch(r'[0-9A-Za-z]+', i) for i in ids))
+
     def test_unapplied_mno_is_unapplied(self):
         self.assertEqual(payment_status_key('UNAPPLIED/MNO'), 'UNAPPLIED')
         self.assertEqual(payment_status_key(' settled '), 'SETTLED')

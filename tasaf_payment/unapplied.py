@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import re
 from datetime import datetime, timezone
@@ -49,8 +50,20 @@ def end_to_end_suffix():
     return suffix if re.fullmatch(r'[0-9A-Za-z]{1,4}', suffix) else ''
 
 
+def _compact(code, room):
+    """A code too long for MUSE, shortened without cutting it: its first two characters and a hash of
+    the whole code, so two benefits never share an id the way two cut-off codes can."""
+    digest = int(hashlib.sha1(code.encode()).hexdigest(), 16)
+    letters = ''
+    while digest:
+        digest, rest = divmod(digest, 36)
+        letters += '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'[rest]
+    return (re.sub(r'[^0-9A-Za-z]', '', code)[:2] + letters)[:room]
+
+
 def _with_tail(code, tail):
-    return f"{code[:MAX_ID - len(tail)]}{tail}"
+    room = MAX_ID - len(tail)
+    return f"{code if len(code) <= room else _compact(code, room)}{tail}"
 
 
 def new_id(code, attempt):
