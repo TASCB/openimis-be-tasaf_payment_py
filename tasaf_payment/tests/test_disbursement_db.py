@@ -145,6 +145,20 @@ class DisbursementDbTest(TestCase):
         self.assertEqual(disbursement.status, DisbursementStatus.APPROVED)
         self.assertEqual(set(disbursement.paylists.values_list('status', flat=True)), {PaylistStatus.APPROVED})
 
+    def test_only_the_current_signer_sees_the_decision(self):
+        from types import SimpleNamespace
+        from approval.gql_queries import ApprovalRequestGQLType as T
+        disbursement = self.generate()
+
+        def can(user):
+            req = self.request(disbursement)
+            return T.resolve_can_decide(req, SimpleNamespace(context=SimpleNamespace(user=user)))
+        self.assertEqual([can(u) for u in (self.auditor, self.dp, self.ed)], [True, False, False])
+        self.sign(self.auditor, disbursement)
+        self.assertEqual([can(u) for u in (self.auditor, self.dp, self.ed)], [False, True, False])
+        self.sign(self.dp, disbursement)
+        self.assertEqual([can(u) for u in (self.dp, self.ed)], [False, True])
+
     def test_the_last_signature_tells_the_submitter(self):
         from unittest import mock
         disbursement = self.generate()
