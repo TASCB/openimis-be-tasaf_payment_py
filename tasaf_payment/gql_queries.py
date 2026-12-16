@@ -101,6 +101,14 @@ class PaymentAccountGQLType(DjangoObjectType):
     recipient_name = graphene.String()
     first_payment_check = graphene.String(description="DONE, DUE, PAID or IN_PAYMENT")
     last_request = graphene.JSONString()
+    household_location = graphene.String(description="Village and district of the household")
+
+    def resolve_household_location(root, info):
+        village = root.group_beneficiary.group.location if root.group_beneficiary_id else None
+        if not village:
+            return None
+        ward = village.parent
+        return f'{village.name}, {ward.parent.name}' if ward and ward.parent else village.name
 
     def resolve_last_request(root, info):
         return last_request(root)
@@ -210,7 +218,7 @@ def with_list_columns(queryset):
     tips_items = (TipsLookupItem.objects.select_related('request').defer(*REQUEST_BODIES)
                   .order_by('-request__created_at'))
     return (queryset
-            .select_related('group_beneficiary__group')
+            .select_related('group_beneficiary__group__location__parent__parent')
             .annotate(
                 _recipient_name=Subquery(primary),
                 _paid=Exists(items.filter(status=PaylistItemStatus.PROCESSED)),

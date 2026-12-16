@@ -5,7 +5,7 @@ from django.test.utils import CaptureQueriesContext
 from core.models import User
 from tasaf_payment.models import PaymentAccount
 
-LIST_FIELDS = '''lastFailureReason lastRequest id uuid accountNumber accountName recipientName firstPaymentCheck
+LIST_FIELDS = '''lastFailureReason lastRequest id uuid accountNumber accountName recipientName householdLocation firstPaymentCheck
  fspType fspName verificationStatus preAuditStatus isPrimary jsonExt dateCreated
  groupBeneficiary { id uuid group { id uuid code } }
  verificationAttempts { result failureReason receivedAt matchScore }'''
