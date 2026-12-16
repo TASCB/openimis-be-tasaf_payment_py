@@ -7,6 +7,7 @@ from django.db import transaction
 
 from tasaf_payment.muse import message as muse_message
 from tasaf_payment.msisdn import normalise
+from tasaf_payment.unapplied import end_to_end_suffix, renumber
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +123,11 @@ def handle_batch_rejection(paylist, status_desc):
         if failure_class == TRANSIENT:
             strikes += 1
         row['action'] = decide(failure_class, strikes, limit)
-        if row['action'] == KEPT:
+        if failure_class == DUPLICATE and end_to_end_suffix():
+            row['action'] = KEPT
+            row['new_end_to_end_id'] = renumber(item)
+            item.save(user=user)
+        elif row['action'] == KEPT:
             _set_strikes(item, strikes, user)
         else:
             row['follow_up'] = withdraw_item(item, failure.reason, failure_class, paylist, user)

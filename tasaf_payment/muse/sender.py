@@ -6,6 +6,7 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal
 
+from tasaf_payment.models import PaylistStatus
 from tasaf_payment.muse import message as muse_message
 
 logger = logging.getLogger(__name__)
@@ -149,6 +150,9 @@ class MuseSender:
 
     def send(self, paylist, topic):
         mode = str(muse_config('muse_submit_mode', SEND)).upper()
+        if not paylist.muse_msg_id or paylist.status == PaylistStatus.REJECTED:
+            from tasaf_payment.unapplied import stamp_suffixed_ids
+            stamp_suffixed_ids(paylist)
         body = muse_message.build(paylist)
 
         if mode == RECORD_ONLY:

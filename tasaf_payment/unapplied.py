@@ -1,4 +1,5 @@
 import logging
+import re
 from datetime import datetime, timezone
 
 from django.db import transaction
@@ -42,9 +43,57 @@ def _taken(candidates):
     return used
 
 
+def end_to_end_suffix():
+    from tasaf_payment.apps import TasafPaymentConfig
+    suffix = str(TasafPaymentConfig.muse_end_to_end_suffix or '').strip()
+    return suffix if re.fullmatch(r'[0-9A-Za-z]{1,4}', suffix) else ''
+
+
+def _with_tail(code, tail):
+    return f"{code[:MAX_ID - len(tail)]}{tail}"
+
+
 def new_id(code, attempt):
-    suffix = f"R{attempt}"
-    return f"{code[:MAX_ID - len(suffix)]}{suffix}"
+    return _with_tail(code, f"R{attempt}{end_to_end_suffix()}")
+
+
+def _fresh_id(code, taken):
+    suffix = end_to_end_suffix()
+    candidate, n = _with_tail(code, suffix), 0
+    while candidate in taken:
+        n += 1
+        candidate = _with_tail(code, f"D{n}{suffix}")
+    taken.add(candidate)
+    return candidate
+
+
+def renumber(item, taken=None):
+    """A new endtoEndId for a payee MUSE already knows (test servers, muse_end_to_end_suffix set)."""
+    code = item.benefit_consumption.code
+    if taken is None:
+        taken = _taken([_with_tail(code, end_to_end_suffix())] +
+                       [_with_tail(code, f"D{n}{end_to_end_suffix()}") for n in range(1, 20)])
+        taken.add(item.end_to_end_id or code)
+    item.end_to_end_id = _fresh_id(code, taken)
+    return item.end_to_end_id
+
+
+def stamp_suffixed_ids(paylist):
+    """Give every payee without a stored endtoEndId one with the suffix, before a first send or a
+    re-send of a paylist MUSE rejected. Nothing happens when no suffix is set."""
+    from tasaf_payment.muse.message import payable_items
+    if not end_to_end_suffix():
+        return 0
+    items = list(payable_items(paylist).filter(end_to_end_id__isnull=True).select_related('benefit_consumption'))
+    items = [i for i in items if i.benefit_consumption_id]
+    if not items:
+        return 0
+    codes = [i.benefit_consumption.code for i in items]
+    taken = _taken([_with_tail(c, end_to_end_suffix()) for c in codes])
+    for item in items:
+        item.end_to_end_id = _fresh_id(item.benefit_consumption.code, taken)
+    PaylistItem.objects.bulk_update(items, ['end_to_end_id'], batch_size=2000)
+    return len(items)
 
 
 def assign_end_to_end_ids(items):
@@ -57,10 +106,12 @@ def assign_end_to_end_ids(items):
             continue
         n = sent.get(benefit.id, 0)
         wanted[item] = (benefit.code, n + 1) if n else (benefit.code, None)
-    taken = _taken([new_id(code, a) for code, a in wanted.values() if a])
+    suffix = end_to_end_suffix()
+    taken = _taken([new_id(code, a) if a else _with_tail(code, suffix) for code, a in wanted.values()
+                    if a or suffix])
     for item, (code, attempt) in wanted.items():
         if attempt is None:
-            item.end_to_end_id = code
+            item.end_to_end_id = _fresh_id(code, taken) if suffix else code
             continue
         candidate = new_id(code, attempt)
         while candidate in taken:

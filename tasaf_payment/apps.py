@@ -72,6 +72,7 @@ DEFAULT_CONFIG = {
     "muse_ack_push": False,
     "muse_rejection_reason_classes": MUSE_REJECTION_REASON_CLASSES,
     "muse_transient_retry_limit": 2,
+    "muse_end_to_end_suffix": "",
     "withdrawn_hold_grace_days": 0,
     "withdrawn_hold_days_without_cycle": 30,
     # Repay refused once a payment came back this many times.
@@ -203,6 +204,7 @@ class TasafPaymentConfig(AppConfig):
     muse_ack_push = None
     muse_rejection_reason_classes = MUSE_REJECTION_REASON_CLASSES
     muse_transient_retry_limit = 2
+    muse_end_to_end_suffix = ""
     withdrawn_hold_grace_days = 0
     withdrawn_hold_days_without_cycle = 30
     unapplied_max_returns = 2
