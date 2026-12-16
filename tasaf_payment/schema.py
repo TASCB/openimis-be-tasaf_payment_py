@@ -52,6 +52,7 @@ from tasaf_payment.gql_mutations import (
     RemoveDisbursementPayeesMutation, RequestCycleClosureMutation, RequestCycleReopenMutation,
     ConfirmPaaReviewMutation, OverridePaaReviewMutation,
     ResubmitDisbursementMutation,
+    SubmitWindowForSignoffMutation, HoldDisbursementPayeesMutation, ReleaseDisbursementMutation,
     SubmitPaylistMutation,
     MoveRejectedToCaseManagementMutation,
 )
@@ -305,9 +306,26 @@ class Query(graphene.ObjectType):
         description="Approved payrolls with payees not yet on a paylist (the Generate picker).",
     )
 
+    windows_to_sign = graphene.Field(
+        graphene.JSONString,
+        description="Payment windows with payees to submit for sign-off, and whether a main or top-up is next.",
+    )
+    window_signoff_summary = graphene.Field(
+        graphene.JSONString, payment_cycle_id=graphene.UUID(required=True),
+        description="Each sign-off of a window: signed, sent, waiting, dropped at release, held and removed.",
+    )
+    disbursements_awaiting_release = graphene.Field(
+        graphene.JSONString, description="Signed disbursements waiting for the Disbursement Manager's release.",
+    )
+    disbursement_hold_options = graphene.Field(
+        graphene.JSONString, disbursement_id=graphene.UUID(required=True),
+        description="Whether this signer may hold payees now, and the districts of the disbursement.",
+    )
+
     paylist_generation_preview = graphene.Field(
         graphene.JSONString,
-        payroll_id=graphene.UUID(required=True),
+        payroll_id=graphene.UUID(),
+        payment_cycle_id=graphene.UUID(),
         batch_type=graphene.String(required=True),
         destination=graphene.String(),
         fsp_code=graphene.String(),
@@ -1265,7 +1283,8 @@ class Query(graphene.ObjectType):
         from tasaf_payment.models import Disbursement
         user = info.context.user
         Query._check_any_permission(user, [TasafPaymentConfig.gql_paylist_search_perms,
-                                           TasafPaymentConfig.gql_sign_disbursement_perms])
+                                           TasafPaymentConfig.gql_sign_disbursement_perms,
+                                           TasafPaymentConfig.gql_release_disbursement_perms])
         disbursement = Disbursement.objects.filter(id=disbursement_id, is_deleted=False).first()
         if not disbursement:
             return None, None
@@ -1294,12 +1313,38 @@ class Query(graphene.ObjectType):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_generate_paylist_perms)
         return PaylistService(info.context.user).payrolls_to_generate()
 
-    def resolve_paylist_generation_preview(self, info, payroll_id, batch_type, destination=None, fsp_code=None,
-                                           **kwargs):
+    def resolve_paylist_generation_preview(self, info, batch_type, payroll_id=None, payment_cycle_id=None,
+                                           destination=None, fsp_code=None, **kwargs):
         from tasaf_payment.services import PaylistService
+        from tasaf_payment.window_signoff import window_payrolls
 
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_generate_paylist_perms)
-        return PaylistService(info.context.user).preview_generation(payroll_id, batch_type, destination, fsp_code or None)
+        payrolls = window_payrolls(payment_cycle_id) if payment_cycle_id else payroll_id
+        return PaylistService(info.context.user).preview_generation(payrolls, batch_type, destination, fsp_code or None)
+
+    def resolve_windows_to_sign(self, info, **kwargs):
+        from tasaf_payment.window_signoff import windows_to_sign
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_generate_paylist_perms)
+        return windows_to_sign(info.context.user)
+
+    def resolve_window_signoff_summary(self, info, payment_cycle_id, **kwargs):
+        from tasaf_payment.window_signoff import summary
+        Query._check_any_permission(info.context.user, [
+            TasafPaymentConfig.gql_generate_paylist_perms, TasafPaymentConfig.gql_release_disbursement_perms,
+            TasafPaymentConfig.gql_sign_disbursement_perms, TasafPaymentConfig.gql_reports_perms])
+        return summary(payment_cycle_id)
+
+    def resolve_disbursements_awaiting_release(self, info, **kwargs):
+        from tasaf_payment.window_signoff import awaiting_release
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_release_disbursement_perms)
+        return awaiting_release()
+
+    def resolve_disbursement_hold_options(self, info, disbursement_id, **kwargs):
+        from tasaf_payment.models import Disbursement
+        from tasaf_payment.window_signoff import WindowSignoffService
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_sign_disbursement_perms)
+        disbursement = Disbursement.objects.filter(id=disbursement_id, is_deleted=False).first()
+        return WindowSignoffService(info.context.user).hold_options(disbursement) if disbursement else None
 
     def resolve_paylist_muse_preview(self, info, paylist_uuid, sample_rows=20, **kwargs):
         from tasaf_payment.muse.message import preview
@@ -1394,6 +1439,9 @@ class Mutation(graphene.ObjectType):
     resubmit_disbursement = ResubmitDisbursementMutation.Field()
     cancel_disbursement = CancelDisbursementMutation.Field()
     remove_disbursement_payees = RemoveDisbursementPayeesMutation.Field()
+    submit_window_for_signoff = SubmitWindowForSignoffMutation.Field()
+    hold_disbursement_payees = HoldDisbursementPayeesMutation.Field()
+    release_disbursement = ReleaseDisbursementMutation.Field()
     request_cycle_closure = RequestCycleClosureMutation.Field()
     request_cycle_reopen = RequestCycleReopenMutation.Field()
     confirm_paa_review = ConfirmPaaReviewMutation.Field()

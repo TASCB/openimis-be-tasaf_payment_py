@@ -22,7 +22,8 @@ def _give_role(user, role_name):
     UserRole.objects.get_or_create(user=user.i_user, role=role, validity_to=None, defaults={'audit_user_id': 1})
 
 
-class DisbursementDbTest(TestCase):
+class DisbursementFixture(TestCase):
+    """A payroll with payees, the tz_* signers in their roles; no tests of its own."""
 
     def setUp(self):
         from payroll.models import BenefitConsumption, Payroll
@@ -69,7 +70,8 @@ class DisbursementDbTest(TestCase):
         disbursement.refresh_from_db()
         return res
 
-    # ---- tests --------------------------------------------------------------------------
+
+class DisbursementDbTest(DisbursementFixture):
     def test_preview_counts_what_generate_creates(self):
         preview = PaylistService(self.maker).preview_generation(self.payroll_id, ALL_BATCH_TYPES, 'MUSE')
         self.assertTrue(preview['success'], preview.get('error'))
@@ -138,12 +140,14 @@ class DisbursementDbTest(TestCase):
                          ['Internal Audit clearance', 'Director of Programs', 'Executive Director',
                           'Director of Finance and Administration'])
 
-    def test_audit_clearance_then_three_signatures_approve_every_paylist(self):
+    def test_audit_clearance_then_three_signatures_wait_for_the_release(self):
         disbursement = self.generate()
         for user in (self.auditor, self.dp, self.ed, self.dfa):
             self.assertTrue(self.sign(user, disbursement)['success'])
         self.assertEqual(disbursement.status, DisbursementStatus.APPROVED)
-        self.assertEqual(set(disbursement.paylists.values_list('status', flat=True)), {PaylistStatus.APPROVED})
+        self.assertEqual(set(disbursement.paylists.values_list('status', flat=True)), {PaylistStatus.PENDING_APPROVAL})
+        self.assertEqual(disbursement.json_ext['signed']['payees'],
+                         PaylistItem.objects.filter(paylist__disbursement=disbursement, is_deleted=False).count())
 
     def test_only_the_current_signer_sees_the_decision(self):
         from types import SimpleNamespace

@@ -36,6 +36,8 @@ DEFAULT_CONFIG = {
     "gql_approve_paylist_perms":         ["270303"],
     "gql_submit_paylist_perms":          ["270304"],
     "gql_sign_disbursement_perms":       ["270305"],
+    # Disbursement Manager: releases a signed disbursement's batches to the E-Payment Officer.
+    "gql_release_disbursement_perms":    ["270306"],
     # Entity 04: Return feedback
     "gql_return_feedback_search_perms":  ["270401"],
     "gql_unapplied_decide_perms":        ["270402"],
@@ -62,6 +64,10 @@ DEFAULT_CONFIG = {
     "gql_muse_settings_approve_perms": ["270903"],
     "muse_change_approval_flow": "MUSE_SETTINGS_CHANGE",
     "disbursement_approval_flow": "DISBURSEMENT_APPROVAL",
+    # Signers whose step may hold districts or households out of a disbursement (role names).
+    "disbursement_hold_roles": ["Internal Auditor", "Disbursement Signer - DFA"],
+    # Sign-offs a payment window may have after its main one.
+    "window_topups_max": 1,
     # SEND: real GovESB send. RECORD_ONLY: demo servers without GovESB — marks SUBMITTED unsent.
     "muse_submit_mode": "SEND",
     "muse_send_max_attempts": 3,
@@ -177,6 +183,7 @@ class TasafPaymentConfig(AppConfig):
     gql_approve_paylist_perms = None
     gql_submit_paylist_perms = None
     gql_sign_disbursement_perms = None
+    gql_release_disbursement_perms = None
     gql_return_feedback_search_perms = None
     gql_unapplied_decide_perms = None
     gql_unapplied_manage_perms = None
@@ -197,6 +204,8 @@ class TasafPaymentConfig(AppConfig):
     gql_muse_settings_approve_perms = None
     muse_change_approval_flow = None
     disbursement_approval_flow = None
+    disbursement_hold_roles = None
+    window_topups_max = None
     muse_submit_mode = None
     muse_send_max_attempts = None
     muse_send_backoff_seconds = None

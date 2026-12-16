@@ -1,0 +1,142 @@
+from tasaf_payment.models import (Disbursement, DisbursementStatus, PaylistItem, PaylistStatus, PaymentAccount,
+                                  VerificationStatus)
+from tasaf_payment.tests import test_disbursement_db as base
+from tasaf_payment.window_signoff import (DROPPED, HELD, KIND_KEY, MAIN, WindowSignoffService, awaiting_release,
+                                          next_kind, summary)
+
+
+class WindowSignoffDbTest(base.DisbursementFixture):
+    """One sign-off per payment window, holds by the auditor or DFA, and the Disbursement Manager's release."""
+
+    def setUp(self):
+        super().setUp()
+        from payment_cycle.models import PaymentCycle
+        from payroll.models import Payroll
+        cycle = PaymentCycle.objects.filter(is_deleted=False).order_by('-start_date').first()
+        if cycle is None:
+            self.skipTest('needs a payment cycle')
+        self.cycle_id = cycle.id
+        # The PAA review has its own tests; here every district counts as confirmed.
+        from unittest import mock
+        from tasaf_payment.apps import TasafPaymentConfig
+        patcher = mock.patch.object(TasafPaymentConfig, 'paa_review_from', None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # This window holds only the test payroll.
+        Payroll.objects.filter(payment_cycle_id=cycle.id).exclude(id=self.payroll_id).update(status='REJECTED')
+        Payroll.objects.filter(id=self.payroll_id).update(payment_cycle_id=cycle.id)
+        self.releaser = base._user('tz_finance') or base._user('Admin')
+
+    def submit(self):
+        with self.captureOnCommitCallbacks(execute=False):
+            result = WindowSignoffService(self.maker).prepare(self.cycle_id)
+        self.assertTrue(result['success'], result.get('error'))
+        return Disbursement.objects.get(id=result['disbursement_id'])
+
+    def sign_all(self, disbursement):
+        for user in (self.auditor, self.dp, self.ed, self.dfa):
+            self.assertTrue(self.sign(user, disbursement)['success'])
+
+    def release(self, disbursement):
+        with self.captureOnCommitCallbacks(execute=False):
+            result = WindowSignoffService(self.releaser).release(disbursement.id)
+        disbursement.refresh_from_db()
+        return result
+
+    def test_the_window_is_one_signoff_of_its_payrolls(self):
+        from tasaf_payment.services import ALL_BATCH_TYPES, PaylistService
+        preview = PaylistService(self.maker).preview_generation([self.payroll_id], ALL_BATCH_TYPES)
+        disbursement = self.submit()
+        self.assertIsNone(disbursement.payroll_id)
+        self.assertEqual(disbursement.json_ext[KIND_KEY], MAIN)
+        self.assertEqual(disbursement.status, DisbursementStatus.PENDING_APPROVAL)
+        items = PaylistItem.objects.filter(paylist__disbursement=disbursement, is_deleted=False)
+        self.assertEqual(items.count(), preview['included'])
+        self.assertEqual(set(disbursement.paylists.values_list('payroll_id', flat=True)), {self.payroll_id})
+
+    def test_one_open_signoff_and_one_topup_per_window(self):
+        self.submit()
+        self.assertEqual(next_kind(self.cycle_id), (None, 'tasaf_payment.error.window_signoff_open'))
+        Disbursement.objects.filter(payment_cycle_id=self.cycle_id, json_ext__has_key=KIND_KEY).update(
+            status=DisbursementStatus.RELEASED)
+        self.assertEqual(next_kind(self.cycle_id), ('TOPUP', None))
+        Disbursement(code='DSB-TEST-TOPUP', payment_cycle_id=self.cycle_id, status=DisbursementStatus.RELEASED,
+                     json_ext={KIND_KEY: 'TOPUP'}).save(username='Admin')
+        self.assertEqual(next_kind(self.cycle_id), (None, 'tasaf_payment.error.window_topups_used'))
+
+    def test_generate_by_payroll_is_replaced_by_the_window(self):
+        from tasaf_payment.services import ALL_BATCH_TYPES, PaylistService
+        result = PaylistService(self.maker).generate(self.payroll_id, ALL_BATCH_TYPES)
+        self.assertEqual(result['error'], 'tasaf_payment.error.generate_by_window')
+
+    def test_release_drops_payees_no_longer_eligible_and_never_replaces_them(self):
+        disbursement = self.submit()
+        self.sign_all(disbursement)
+        item = PaylistItem.objects.filter(paylist__disbursement=disbursement, is_deleted=False).first()
+        signed = disbursement.json_ext['signed']['payees']
+        PaymentAccount.objects.filter(id=item.payment_account_id).update(verification_status=VerificationStatus.FAILED)
+        self.assertIn(str(disbursement.id), [r['id'] for r in awaiting_release()])
+        result = self.release(disbursement)
+        self.assertNotIn(str(disbursement.id), [r['id'] for r in awaiting_release()])
+        self.assertTrue(result['success'], result.get('error'))
+        same_account = PaylistItem.objects.filter(paylist__disbursement=disbursement,
+                                                  payment_account_id=item.payment_account_id)
+        self.assertFalse(same_account.filter(is_deleted=False).exists())
+        self.assertTrue(same_account.filter(json_ext__has_key=DROPPED).exists())
+        self.assertEqual(disbursement.status, DisbursementStatus.RELEASED)
+        live = PaylistItem.objects.filter(paylist__disbursement=disbursement, is_deleted=False).count()
+        self.assertEqual(live + same_account.count(), signed)
+        self.assertNotIn(PaylistStatus.PENDING_APPROVAL, set(disbursement.paylists.values_list('status', flat=True)))
+        row = next(r for r in summary(self.cycle_id) if r['id'] == str(disbursement.id))
+        self.assertEqual(row['dropped']['payees'] + row['waiting_submit']['payees'], signed)
+
+    def test_release_needs_all_four_signatures(self):
+        disbursement = self.submit()
+        self.sign(self.auditor, disbursement)
+        self.assertEqual(self.release(disbursement)['error'], 'tasaf_payment.error.disbursement_not_signed')
+
+    def test_whoever_released_the_batches_cannot_submit_them(self):
+        from tasaf_payment.services import PaylistService
+        disbursement = self.submit()
+        self.sign_all(disbursement)
+        self.release(disbursement)
+        paylist = disbursement.paylists.filter(status=PaylistStatus.APPROVED).first()
+        result = PaylistService(self.releaser).submit(str(paylist.uuid))
+        self.assertEqual(result['error'], 'tasaf_payment.error.releaser_cannot_submit')
+
+    def household(self, disbursement):
+        return (PaylistItem.objects.filter(paylist__disbursement=disbursement, is_deleted=False)
+                .values_list('payment_account__group_beneficiary__group__code', flat=True).first())
+
+    def test_the_auditor_holds_a_household_which_is_freed_for_the_topup(self):
+        from tasaf_payment.services import not_on_a_paylist
+        from payroll.models import BenefitConsumption
+        disbursement = self.submit()
+        hhid = self.household(disbursement)
+        if PaylistItem.objects.filter(paylist__disbursement=disbursement, is_deleted=False).count() < 2:
+            self.skipTest('needs two payees')
+        result = WindowSignoffService(self.auditor).hold(disbursement.id, hhids=[hhid], reason='duplicate check')
+        self.assertTrue(result['success'], result.get('error'))
+        held = PaylistItem.objects.filter(paylist__disbursement=disbursement, json_ext__has_key=HELD)
+        self.assertEqual(held.count(), result['held'])
+        self.assertFalse(held.filter(is_deleted=False).exists())
+        freed = not_on_a_paylist(BenefitConsumption.objects.filter(id__in=held.values('benefit_consumption_id')))
+        self.assertEqual(freed.count(), held.count())
+        self.assertEqual(disbursement.__class__.objects.get(id=disbursement.id).json_ext['holds'][0]['reason'],
+                         'duplicate check')
+
+    def test_only_the_auditor_and_dfa_steps_may_hold(self):
+        disbursement = self.submit()
+        hhid = self.household(disbursement)
+        refused = WindowSignoffService(self.dp).hold(disbursement.id, hhids=[hhid], reason='x')
+        self.assertEqual(refused['error'], 'tasaf_payment.error.hold_not_your_step')
+        self.sign(self.auditor, disbursement)
+        at_dp = WindowSignoffService(self.dp).hold(disbursement.id, hhids=[hhid], reason='x')
+        self.assertEqual(at_dp['error'], 'tasaf_payment.error.hold_not_allowed_at_step')
+
+    def test_holding_every_payee_is_refused(self):
+        disbursement = self.submit()
+        everyone = list(PaylistItem.objects.filter(paylist__disbursement=disbursement, is_deleted=False)
+                        .values_list('payment_account__group_beneficiary__group__code', flat=True).distinct())
+        result = WindowSignoffService(self.auditor).hold(disbursement.id, hhids=everyone, reason='x')
+        self.assertEqual(result['error'], 'tasaf_payment.error.hold_everything')

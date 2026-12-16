@@ -1280,3 +1280,60 @@ class RequestCycleReopenMutation(_CycleClosureAction, BaseMutation):
 
     class Input(CycleClosureInputType):
         pass
+
+
+# ─── Window sign-off ──────────────────────────────────────────────────────────
+
+class _WindowSignoffAction:
+    _mutation_module = TasafPaymentConfig.name
+    _perms = None
+
+    @classmethod
+    def _validate_mutation(cls, user, **data):
+        _require_perms(user, getattr(TasafPaymentConfig, cls._perms))
+
+    @classmethod
+    def _mutate(cls, user, **data):
+        from tasaf_payment.window_signoff import WindowSignoffService
+        result = cls._run(WindowSignoffService(user), data)
+        if not result.get('success'):
+            raise ValidationError(result.get('error') or 'Window sign-off action failed')
+
+
+class SubmitWindowForSignoffMutation(_WindowSignoffAction, BaseMutation):
+    _mutation_class = "SubmitWindowForSignoffMutation"
+    _perms = 'gql_generate_paylist_perms'
+
+    @staticmethod
+    def _run(service, data):
+        return service.prepare(data['payment_cycle_id'])
+
+    class Input(OpenIMISMutation.Input):
+        payment_cycle_id = graphene.UUID(required=True)
+
+
+class HoldDisbursementPayeesMutation(_WindowSignoffAction, BaseMutation):
+    _mutation_class = "HoldDisbursementPayeesMutation"
+    _perms = 'gql_sign_disbursement_perms'
+
+    @staticmethod
+    def _run(service, data):
+        return service.hold(data['disbursement_id'], data.get('district_ids'), data.get('hhids'), data.get('reason'))
+
+    class Input(OpenIMISMutation.Input):
+        disbursement_id = graphene.UUID(required=True)
+        district_ids = graphene.List(graphene.Int, required=False)
+        hhids = graphene.List(graphene.String, required=False)
+        reason = graphene.String(required=True)
+
+
+class ReleaseDisbursementMutation(_WindowSignoffAction, BaseMutation):
+    _mutation_class = "ReleaseDisbursementMutation"
+    _perms = 'gql_release_disbursement_perms'
+
+    @staticmethod
+    def _run(service, data):
+        return service.release(data['disbursement_id'])
+
+    class Input(DisbursementInputType):
+        pass

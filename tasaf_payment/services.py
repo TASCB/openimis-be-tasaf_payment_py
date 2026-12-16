@@ -529,74 +529,8 @@ class PaylistService:
         fsp_code: str = None,
         per_fsp: bool = True,
     ) -> dict:
-        """Generate one or more Paylists from verified + pre-audited accounts."""
-        try:
-            from payroll.models import (
-                BenefitConsumption,
-                BenefitConsumptionStatus,
-                PayrollBenefitConsumption,
-            )
-            from tasaf_payment.apps import TasafPaymentConfig
-
-            status_error = self.payroll_status_error(payroll_id)
-            if status_error:
-                return {'success': False, 'error': status_error}
-
-            destination = self._resolve_destination(destination)
-            if destination is None:
-                return {'success': False, 'error': _("tasaf_payment.error.unknown_destination")}
-
-            accepted = BenefitConsumption.objects.filter(
-                id__in=PayrollBenefitConsumption.objects.filter(
-                    payroll_id=payroll_id, is_deleted=False,
-                ).values_list('benefit_id', flat=True),
-                status=BenefitConsumptionStatus.ACCEPTED,
-                is_deleted=False,
-            )
-            if not accepted.exists():
-                return {'success': False, 'error': _("tasaf_payment.error.no_accepted_benefits")}
-            benefit_count = not_on_a_paylist(accepted).count()
-            if benefit_count == 0:
-                return {'success': False, 'error': _("tasaf_payment.error.benefits_already_on_paylists")}
-
-            try:
-                threshold = int(TasafPaymentConfig.paylist_async_threshold or 0)
-            except (TypeError, ValueError):
-                threshold = 0
-
-            if threshold and benefit_count > threshold:
-                try:
-                    from tasaf_payment.tasks import generate_paylists_task
-                    generate_paylists_task.delay(
-                        self.user.id,
-                        str(payroll_id),
-                        batch_type,
-                        str(payment_cycle_id) if payment_cycle_id else None,
-                        destination,
-                        fsp_code,
-                        per_fsp,
-                    )
-                    logger.info(
-                        "PaylistService.generate: queued async (benefits=%d > threshold=%d, payroll=%s)",
-                        benefit_count, threshold, payroll_id,
-                    )
-                    return {
-                        'success': True, 'error': None, 'queued': True,
-                        'paylists': [], 'paylist_count': 0, 'total_items': 0,
-                        'paylist_uuid': None, 'item_count': 0,
-                    }
-                except Exception:  # noqa: BLE001 — no broker / enqueue failure → run inline
-                    logger.warning(
-                        "PaylistService.generate: async enqueue failed, running inline",
-                        exc_info=True,
-                    )
-
-            return self.generate_sync(payroll_id, batch_type, payment_cycle_id, destination, fsp_code,
-                                      per_fsp=per_fsp)
-
-        except Exception as exc:
-            logger.exception("PaylistService.generate failed")
-            return output_exception(model_name="Paylist", method="generate", exception=exc)
+        """Payments are generated per window (window_signoff.prepare); re-sends from the Unapplied page."""
+        return {'success': False, 'error': _("tasaf_payment.error.generate_by_window")}
 
     def generate_sync(
         self,
@@ -607,9 +541,12 @@ class PaylistService:
         fsp_code: str = None,
         resends_only: bool = False,
         per_fsp: bool = True,
+        disbursement=None,
+        sign: bool = True,
     ) -> dict:
         """Build the paylists and items: BANK or MNO only, one paylist per FSP unless per_fsp is False,
-        split at paylist_max_batch_size; items use bulk_create (no per-item history by design)."""
+        split at paylist_max_batch_size; items use bulk_create (no per-item history by design).
+        A window sign-off passes its own disbursement and requests the signatures itself (sign=False)."""
         try:
             from payroll.models import (
                 BenefitConsumption,
@@ -646,7 +583,6 @@ class PaylistService:
             ).values_list('benefit_id', flat=True)
 
             created, codes = [], {}
-            disbursement = None
 
             with transaction.atomic():
                 # One generation per payroll at a time, so two runs cannot both pass the check below.
@@ -749,7 +685,7 @@ class PaylistService:
                     if held_by_paa:
                         return {'success': False, 'error': _("tasaf_payment.error.paa_all_held")}
                     return {'success': False, 'error': _("tasaf_payment.error.no_eligible_accounts")}
-                if disbursement is not None:
+                if disbursement is not None and sign:
                     from tasaf_payment.disbursement import DisbursementService
                     try:
                         DisbursementService(self.user).request_signatures(disbursement)
@@ -831,7 +767,8 @@ class PaylistService:
     def preview_generation(self, payroll_id, batch_type, destination=None, fsp_code=None):
         """What generating this batch would do, without writing anything: who is included (count,
         amounts, per channel and FSP in the Reports summary layout), who is left out and why, and what
-        will cause trouble later. Pairs benefits exactly as generate_sync does."""
+        will cause trouble later. Pairs benefits exactly as generate_sync does. A list of payrolls (one
+        window) is previewed as one batch: each benefit is paired on its own, so the sum is the same."""
         from payroll.models import BenefitConsumption, BenefitConsumptionStatus, Payroll, PayrollBenefitConsumption
         from tasaf_payment.apps import TasafPaymentConfig
         from tasaf_payment.charges import ChargeError, gross_up
@@ -841,16 +778,20 @@ class PaylistService:
         from tasaf_payment.summary import household_of, provider_rows
         from tasaf_payment.unapplied import provider_changed, resend_origins
 
-        error = self.payroll_status_error(payroll_id)
-        if error:
-            return {'success': False, 'error': error}
+        payroll_ids = list(payroll_id) if isinstance(payroll_id, (list, tuple)) else [payroll_id]
+        if not payroll_ids:
+            return {'success': False, 'error': _("tasaf_payment.error.window_no_approved_payroll")}
+        for one in payroll_ids:
+            error = self.payroll_status_error(one)
+            if error:
+                return {'success': False, 'error': error}
         destination = self._resolve_destination(destination)
         targets = PREVIEW_TARGETS.get(batch_type)
         if destination is None or targets is None:
             return {'success': False, 'error': _("tasaf_payment.validation.invalid_batch_type")}
 
         accepted = BenefitConsumption.objects.filter(
-            id__in=PayrollBenefitConsumption.objects.filter(payroll_id=payroll_id, is_deleted=False)
+            id__in=PayrollBenefitConsumption.objects.filter(payroll_id__in=payroll_ids, is_deleted=False)
             .values('benefit_id'),
             status=BenefitConsumptionStatus.ACCEPTED, is_deleted=False,
         )
@@ -861,7 +802,7 @@ class PaylistService:
         codes, fsp_codes = {}, set()
         excluded = {'ALREADY_ON_PAYLIST': accepted_count - benefits.count(), 'OTHER_FSP': 0, 'UNAPPLIED_RESEND': 0,
                     'PAA_REVIEW': 0}
-        cycle = getattr(Payroll.objects.filter(id=payroll_id).select_related('payment_cycle').first(),
+        cycle = getattr(Payroll.objects.filter(id=payroll_ids[0]).select_related('payment_cycle').first(),
                         'payment_cycle', None)
         hold = Hold.of(cycle)
         channels, per_fsp, warnings = [], {}, []
@@ -1045,7 +986,8 @@ class PaylistService:
         """Queue the send on the worker; a big paylist outlasts the web request."""
         refusal = (_closed_cycle_refusal(Paylist.objects.filter(uuid=paylist_uuid).values_list(
             'payment_cycle_id', flat=True).first())
-                   or _breakdown_refusal(paylist_uuid) or _claim_submit(paylist_uuid, self.user))
+                   or _releaser_refusal(paylist_uuid, self.user) or _breakdown_refusal(paylist_uuid)
+                   or _claim_submit(paylist_uuid, self.user))
         if refusal:
             return refusal
         try:
@@ -1514,6 +1456,14 @@ SUBMIT_ERROR_TEXT = {
 
 QUEUED = 'QUEUED'
 BREAKDOWN_KEY = 'benefit_breakdown_at_submit'
+
+
+def _releaser_refusal(paylist_uuid, user):
+    """Whoever released a disbursement's batches does not submit them too."""
+    released_by = Paylist.objects.filter(uuid=paylist_uuid).values_list('json_ext__released_by', flat=True).first()
+    if released_by and released_by == str(getattr(user, 'id', '')):
+        return {'success': False, 'outcome': 'REFUSED', 'error': _("tasaf_payment.error.releaser_cannot_submit")}
+    return None
 
 
 def _breakdown_refusal(paylist_uuid):

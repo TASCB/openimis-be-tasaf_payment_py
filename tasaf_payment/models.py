@@ -293,6 +293,8 @@ class DisbursementStatus(models.TextChoices):
     PENDING_APPROVAL = 'PENDING_APPROVAL', _("PENDING_APPROVAL")
     RETURNED = 'RETURNED', _("RETURNED")
     APPROVED = 'APPROVED', _("APPROVED")
+    # Re-checked by the Disbursement Manager; its paylists can be submitted.
+    RELEASED = 'RELEASED', _("RELEASED")
     CANCELLED = 'CANCELLED', _("CANCELLED")
 
 

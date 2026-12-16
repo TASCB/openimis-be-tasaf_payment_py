@@ -101,7 +101,8 @@ def visible_items(disbursement, user):
     from tasaf_payment.apps import TasafPaymentConfig
     from tasaf_payment.scope import ITEM_HOUSEHOLD_LOCATION, scope
     items = live_items(disbursement)
-    if user.has_perms(TasafPaymentConfig.gql_sign_disbursement_perms):
+    if (user.has_perms(TasafPaymentConfig.gql_sign_disbursement_perms)
+            or user.has_perms(TasafPaymentConfig.gql_release_disbursement_perms)):
         return items
     return scope(items, user, ITEM_HOUSEHOLD_LOCATION)
 
@@ -353,19 +354,16 @@ def on_approval_finalized(**kwargs):
         user = getattr(kwargs.get('cls_'), 'user', None) or inbound_audit_user(disbursement)
         decision = data.get('decision')
         if decision == 'APPROVED':
+            # The paylists wait for the Disbursement Manager's release (window_signoff.release).
             from tasaf_payment.events import emit_disbursement_event
-            now = _now()
-            approved = 0
-            for paylist in disbursement.paylists.filter(is_deleted=False, status=PaylistStatus.PENDING_APPROVAL):
-                paylist.status = PaylistStatus.APPROVED
-                paylist.approved_at = now
-                paylist.save(user=user)
-                approved += 1
+            from tasaf_payment.window_signoff import signed_snapshot
             disbursement.status = DisbursementStatus.APPROVED
-            disbursement.approved_at = now
+            disbursement.approved_at = _now()
+            disbursement.json_ext = {**(disbursement.json_ext or {}), 'signed': signed_snapshot(disbursement)}
             disbursement.save(user=user)
-            emit_disbursement_event(disbursement, 'approved', paylists=approved)
-            logger.info("disbursement %s approved; its paylists can be submitted", disbursement.code)
+            paylists = disbursement.paylists.filter(is_deleted=False, status=PaylistStatus.PENDING_APPROVAL).count()
+            emit_disbursement_event(disbursement, 'approved', paylists=paylists)
+            logger.info("disbursement %s signed; waiting for release", disbursement.code)
         elif decision in ('REJECTED', 'CANCELLED'):
             _mark_returned(disbursement, req, user)
     except Exception as exc:
