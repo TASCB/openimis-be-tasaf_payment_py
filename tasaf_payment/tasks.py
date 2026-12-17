@@ -21,11 +21,14 @@ def _chunks(iterable, size):
         yield chunk
 
 
-def build_account_queryset(filters: dict):
-    """Build a PaymentAccount queryset from flexible filter criteria."""
+def build_account_queryset(filters: dict, user=None):
+    """Build a PaymentAccount queryset from flexible filter criteria, limited to the user's districts."""
     from tasaf_payment.models import PaymentAccount, VerificationStatus
+    from tasaf_payment.scope import HOUSEHOLD_LOCATION, scope
 
     qs = PaymentAccount.objects.filter(is_deleted=False)
+    if user is not None:
+        qs = scope(qs, user, HOUSEHOLD_LOCATION)
 
     if filters.get('account_ids'):
         return qs.filter(id__in=filters['account_ids'])
@@ -127,7 +130,8 @@ def build_pre_audit_queryset(filters: dict):
 def run_batch_verification_task(self, filters: dict, user_id: int):
     """Split a filtered account set into chunks for dispatch_verification_chunk."""
     try:
-        qs = build_account_queryset(filters)
+        from core.models import User
+        qs = build_account_queryset(filters, User.objects.get(id=user_id))
         accounts = list(qs.values_list('id', 'fsp_name'))
         total = len(accounts)
 

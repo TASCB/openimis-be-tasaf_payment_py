@@ -35,6 +35,14 @@ def _require_perms(user, perms):
         raise ValidationError(_("mutation.authentication_required"))
 
 
+def _require_whole_request(user):
+    """Resend or release a whole GePG/TIPS message: it holds accounts of every district."""
+    _require_perms(user, TasafPaymentConfig.gql_run_verification_perms)
+    from payroll.scope import sees_all_locations
+    if not sees_all_locations(user):
+        raise ValidationError(_("tasaf_payment.error.whole_request_country_wide_only"))
+
+
 def _error(exc):
     """Mutation error list: our refusals keep their text, anything else is logged and shown plainly."""
     from tasaf_payment.account_check import AccountCheckError
@@ -207,7 +215,9 @@ class RunVerificationMutation(BaseMutation):
         from tasaf_payment.services import verification_dispatcher
         client_mutation_id = data.pop('client_mutation_id', None)
         data.pop('client_mutation_label', None)
-        account_ids = _resolve_account_ids(data.get('account_uuids', []))
+        from tasaf_payment.tasks import build_account_queryset
+        account_ids = list(build_account_queryset({'account_uuids': data.get('account_uuids', [])}, user)
+                           .values_list('id', flat=True))
         result = verification_dispatcher(user).dispatch(
             account_ids, before_first_payment=bool(data.get('before_first_payment')))
         outcome.remember(client_mutation_id, result)
@@ -866,7 +876,7 @@ class ResendGepgVerificationMutation(OpenIMISMutation):
         from tasaf_payment.services import queue_or_inline
         from tasaf_payment.tasks import resend_gepg_request_task
         try:
-            _require_perms(user, TasafPaymentConfig.gql_run_verification_perms)
+            _require_whole_request(user)
             sender = GepgVerificationSender(user)
             ids, after_change = sender.resend_accounts(data['acc_verif_id'])
             result = queue_or_inline(
@@ -891,7 +901,7 @@ class ReleaseGepgVerificationMutation(OpenIMISMutation):
     def async_mutate(cls, user, **data):
         from tasaf_payment.gepg.sweeper import release
         try:
-            _require_perms(user, TasafPaymentConfig.gql_run_verification_perms)
+            _require_whole_request(user)
             release(data['acc_verif_id'], user)
             return None
         except Exception as exc:
@@ -937,7 +947,7 @@ class ResendTipsLookupMutation(OpenIMISMutation):
         from tasaf_payment.tasks import resend_tips_lookup_task
         from tasaf_payment.tips.sender import TipsLookupSender
         try:
-            _require_perms(user, TasafPaymentConfig.gql_run_verification_perms)
+            _require_whole_request(user)
             request = TipsLookupRequest.objects.filter(msg_id=data['msg_id']).first()
             if not request:
                 return [{'message': f"No TIPS lookup {data['msg_id']}"}]
@@ -969,7 +979,7 @@ class ReleaseTipsLookupMutation(OpenIMISMutation):
     def async_mutate(cls, user, **data):
         from tasaf_payment.tips.sweeper import release
         try:
-            _require_perms(user, TasafPaymentConfig.gql_run_verification_perms)
+            _require_whole_request(user)
             release(data['msg_id'], user)
             return None
         except Exception as exc:

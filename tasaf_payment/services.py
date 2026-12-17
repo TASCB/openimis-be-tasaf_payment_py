@@ -1874,7 +1874,7 @@ class BatchVerificationService:
                 task_args=(filters, self.user.id),
                 inline=lambda ids: verification_dispatcher(self.user).dispatch(
                     ids, before_first_payment=bool(filters.get('before_first_payment'))),
-                count_ids=lambda: build_account_queryset(filters).values_list('id', flat=True),
+                count_ids=lambda: build_account_queryset(filters, self.user).values_list('id', flat=True),
                 label='BatchVerificationService.dispatch',
                 # Inline dispatch publishes to GovESB, so it is capped.
                 bounded=True,

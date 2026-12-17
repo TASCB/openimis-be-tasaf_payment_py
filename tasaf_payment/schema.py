@@ -1372,7 +1372,7 @@ class Query(graphene.ObjectType):
         if not filters:
             raise ValueError(_("tasaf_payment.validation.batch_verification_requires_filter"))
         filters['before_first_payment'] = before_first_payment
-        ids = list(build_account_queryset(filters).values_list('id', flat=True))
+        ids = list(build_account_queryset(filters, info.context.user).values_list('id', flat=True))
         return verification_dispatcher(info.context.user).preview(
             ids, sample_rows=max(0, min(int(sample_rows or 0), 200)), before_first_payment=before_first_payment)
 
