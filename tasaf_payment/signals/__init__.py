@@ -167,6 +167,9 @@ def bind_service_signals():
 
     bind_service_signal('payroll_service.create', check_cycle_open, bind_type=ServiceSignalBindType.BEFORE)
 
+    from tasaf_payment.payment_change_check import on_decided
+    bind_service_signal('case_pending_service.decide', on_decided, bind_type=ServiceSignalBindType.AFTER)
+
     try:
         from tasaf_payment.approval_adapter import PaylistApprovalAdapter
         from tasaf_payment.muse.setup import on_approval_finalized as on_muse_change_finalized

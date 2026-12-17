@@ -167,10 +167,10 @@ def create_job(user, file_name, content):
             raise AccountCheckError(f'The file has more than {max_rows():,} rows; split it')
     if not records:
         raise AccountCheckError('The file has no rows')
-    return _create(user, file_name, records)
+    return create_rows(user, file_name, records)
 
 
-def _create(user, file_name, records):
+def create_rows(user, file_name, records, source=AccountCheckSource.CSV):
     from tasaf_payment import prefixes
 
     cache, seen, table = {}, {}, prefixes.table()
@@ -186,7 +186,7 @@ def _create(user, file_name, records):
             result=AccountCheckResult.INVALID if problem else AccountCheckResult.WAITING))
     with transaction.atomic():
         job = AccountCheckJob.objects.create(
-            file_name=(file_name or '')[:255], created_by=getattr(user, 'username', '') or '',
+            source=source, file_name=(file_name or '')[:255], created_by=getattr(user, 'username', '') or '',
             created_by_user_id=str(getattr(user, 'id', '') or ''), row_count=len(rows),
             valid_count=sum(1 for r in rows if not r.problem))
         for row in rows:
@@ -212,7 +212,7 @@ def copy_job(user, job_uuid):
                .iterator(chunk_size=5000)]
     if not records:
         raise AccountCheckError('The check has no rows')
-    return _create(user, job.file_name, records)
+    return create_rows(user, job.file_name, records)
 
 
 def queue_resend(user, job_uuid):
@@ -453,6 +453,7 @@ def sees_every_account(user):
 
 
 def visible_jobs(queryset, user):
+    queryset = queryset.exclude(source=AccountCheckSource.PAYMENT_CHANGE)  # shown on the pending update instead
     if sees_every_account(user):
         return queryset
     return queryset.exclude(source=AccountCheckSource.ALL_ACCOUNTS)
@@ -712,6 +713,10 @@ def complete(job_id):
     from django.db.models import Max
     with transaction.atomic():
         job = AccountCheckJob.objects.select_for_update().filter(id=job_id).first()
+        if job and job.source == AccountCheckSource.PAYMENT_CHANGE and \
+                not job.rows.filter(result=AccountCheckResult.WAITING).exists():
+            from tasaf_payment.payment_change_check import on_done
+            transaction.on_commit(lambda: on_done(job.id))
         if job and job.status == AccountCheckStatus.DONE:
             # A late answer after "No answer": finished at that answer.
             last = job.rows.aggregate(last=Max('answered_at'))['last']
@@ -725,7 +730,8 @@ def complete(job_id):
         job.status = AccountCheckStatus.DONE
         job.finished_at = datetime.now(tz=timezone.utc)
         job.save(update_fields=['status', 'finished_at'])
-        emit_account_check_done(job)
+        if job.source != AccountCheckSource.PAYMENT_CHANGE:
+            emit_account_check_done(job)
     logger.info("Account check %s done", job.uuid)
     return True
 

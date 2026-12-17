@@ -773,6 +773,7 @@ class AccountCheckResult(models.TextChoices):
 class AccountCheckSource(models.TextChoices):
     CSV = 'CSV', _("CSV")
     ALL_ACCOUNTS = 'ALL_ACCOUNTS', _("ALL_ACCOUNTS")
+    PAYMENT_CHANGE = 'PAYMENT_CHANGE', _("PAYMENT_CHANGE")  # one row, started by the TMO's approval
 
 
 class AccountCheckJob(models.Model):
