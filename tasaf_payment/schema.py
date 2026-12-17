@@ -761,6 +761,7 @@ class Query(graphene.ObjectType):
         if paylist.muse_msg_id:
             match |= Q(msg_id=paylist.muse_msg_id)
         rows = MuseTransactionLog.objects.filter(match).order_by('-created_at', '-id')[:min(limit or 100, 500)]
+        sees_body = info.context.user.has_perms(TasafPaymentConfig.gql_muse_settings_search_perms)
         return [MuseLogEntryGQLType(
             created_at=r.created_at, direction=r.direction, transaction_type=r.transaction_type,
             status=r.status, attempt_number=r.attempt_number, msg_id=r.msg_id,
@@ -768,7 +769,7 @@ class Query(graphene.ObjectType):
             http_status_code=r.http_status_code, item_count=r.item_count,
             amount=float(r.amount) if r.amount is not None else None, benefit_code=r.benefit_code,
             error_message=r.error_message,
-            response_body=(r.response_body or '')[:2000] if sees_full_numbers(info.context.user) else '',
+            response_body=(r.response_body or '')[:2000] if sees_body else '',
             muse_feedback=muse_feedback(r.response_body),
         ) for r in rows]
 
@@ -1350,7 +1351,8 @@ class Query(graphene.ObjectType):
     def resolve_paylist_muse_preview(self, info, paylist_uuid, sample_rows=20, **kwargs):
         from tasaf_payment.muse.message import preview
 
-        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_paylist_search_perms)
+        # The raw message is for integration staff, not the E-Payment Officer.
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_muse_settings_search_perms)
         paylist = Paylist.objects.filter(id=paylist_uuid, is_deleted=False).first()
         if paylist is None:
             raise ValueError(_("tasaf_payment.error.paylist_not_found"))
@@ -1363,6 +1365,8 @@ class Query(graphene.ObjectType):
         from tasaf_payment.tasks import build_account_queryset
 
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_run_verification_perms)
+        # The raw message is for integration staff only.
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_muse_settings_search_perms)
         before_first_payment = bool(kwargs.pop('before_first_payment', False))
         filters = {k: v for k, v in kwargs.items() if v not in (None, '')}
         if not filters:
