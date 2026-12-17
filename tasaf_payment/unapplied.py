@@ -124,7 +124,7 @@ def assign_end_to_end_ids(items):
                     if a or suffix])
     for item, (code, attempt) in wanted.items():
         if attempt is None:
-            item.end_to_end_id = _fresh_id(code, taken) if suffix else code
+            item.end_to_end_id = _fresh_id(code, taken) if suffix else _with_tail(code, '')
             continue
         candidate = new_id(code, attempt)
         while candidate in taken:

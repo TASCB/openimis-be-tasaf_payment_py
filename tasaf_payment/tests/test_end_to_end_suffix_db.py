@@ -58,3 +58,14 @@ class EndToEndSuffixDbTest(TestCase):
         for item in items:
             self.assertEqual(item.end_to_end_id[:-2], item.benefit_consumption.code[:14])
             self.assertTrue(item.end_to_end_id.endswith('U1'))
+
+    def test_a_benefit_code_longer_than_muse_allows_is_shortened_not_refused(self):
+        class Item:
+            benefit_consumption_id, end_to_end_id = 'b-1', None
+        item = Item()
+        item.benefit_consumption = Item()
+        item.benefit_consumption.id, item.benefit_consumption.code = 'b-1', 'W1216101500001XYZ'
+        with suffix(''), mock.patch('tasaf_payment.unapplied._sent_counts', return_value={}):
+            assign_end_to_end_ids([item])
+        self.assertEqual(len(item.end_to_end_id), 16)
+        self.assertTrue(item.end_to_end_id.startswith('W1'))
