@@ -38,6 +38,8 @@ DEFAULT_CONFIG = {
     "gql_sign_disbursement_perms":       ["270305"],
     # Disbursement Manager: releases a signed disbursement's batches to the E-Payment Officer.
     "gql_release_disbursement_perms":    ["270306"],
+    # Approve a programme, payment plan or window made by someone without this right (PCT Manager).
+    "gql_pct_creation_approve_perms":    ["270311"],
     # Entity 04: Return feedback
     "gql_return_feedback_search_perms":  ["270401"],
     "gql_unapplied_decide_perms":        ["270402"],
@@ -64,6 +66,7 @@ DEFAULT_CONFIG = {
     "gql_muse_settings_approve_perms": ["270903"],
     "muse_change_approval_flow": "MUSE_SETTINGS_CHANGE",
     "disbursement_approval_flow": "DISBURSEMENT_APPROVAL",
+    "pct_creation_approval_flow": "PCT_CREATION_APPROVAL",
     # Signers whose step may hold districts or households out of a disbursement (role names).
     "disbursement_hold_roles": ["Internal Auditor", "Disbursement Signer - DFA"],
     # Sign-offs a payment window may have after its main one.
@@ -184,6 +187,7 @@ class TasafPaymentConfig(AppConfig):
     gql_submit_paylist_perms = None
     gql_sign_disbursement_perms = None
     gql_release_disbursement_perms = None
+    gql_pct_creation_approve_perms = None
     gql_return_feedback_search_perms = None
     gql_unapplied_decide_perms = None
     gql_unapplied_manage_perms = None
@@ -204,6 +208,7 @@ class TasafPaymentConfig(AppConfig):
     gql_muse_settings_approve_perms = None
     muse_change_approval_flow = None
     disbursement_approval_flow = None
+    pct_creation_approval_flow = None
     disbursement_hold_roles = None
     window_topups_max = None
     muse_submit_mode = None
@@ -266,6 +271,9 @@ class TasafPaymentConfig(AppConfig):
 
         from tasaf_payment.closure import connect_signals
         connect_signals()
+
+        from tasaf_payment import creation_approval
+        creation_approval.connect_signals()
 
         from tasaf_payment import current_user
         current_user.connect_signals()
