@@ -749,18 +749,19 @@ class PaylistService:
         if self._resolve_destination(None) == PaymentDestination.MUSE:
             for payroll_id, resends in _ready_resends(pending, held).items():
                 ready[payroll_id] = ready.get(payroll_id, 0) - resends
-        out = []
-        for payroll in payrolls:
-            if not left.get(payroll.id):
-                continue
-            cycle = payroll.payment_cycle
-            out.append({'id': str(payroll.id), 'name': payroll.name, 'payees_left': left[payroll.id],
-                        'ready': max(ready.get(payroll.id, 0), 0),
-                        'amount_left': str(amount_left.get(payroll.id) or 0),
-                        'channel': payroll.payment_method or None,
-                        'payment_cycle_id': str(cycle.id) if cycle else None,
-                        'payment_cycle_code': getattr(cycle, 'code', None)})
-        return out
+        return [{**_payroll_row(payroll), 'payees_left': left[payroll.id], 'ready': max(ready.get(payroll.id, 0), 0),
+                 'amount_left': str(amount_left.get(payroll.id) or 0)} for payroll in payrolls if left.get(payroll.id)]
+
+    def payrolls_with_payees_left(self):
+        """The payrolls payrolls_to_generate lists, without counting: one EXISTS each, for a quick first list."""
+        from payroll.models import BenefitConsumptionStatus, Payroll, PayrollBenefitConsumption
+        left = PayrollBenefitConsumption.objects.filter(
+            payroll_id=OuterRef('id'), is_deleted=False,
+            benefit__status=BenefitConsumptionStatus.ACCEPTED, benefit__is_deleted=False,
+        ).filter(~Exists(benefits_on_a_paylist().filter(benefit_consumption_id=OuterRef('benefit_id'))))
+        payrolls = (Payroll.objects.filter(status__in=self.ALLOWED_PAYROLL_STATUSES, is_deleted=False)
+                    .filter(Exists(left)).select_related('payment_cycle').order_by('-date_created'))
+        return [_payroll_row(payroll) for payroll in payrolls]
 
     @check_authentication
 
@@ -1168,6 +1169,14 @@ def accounts_of(accounts, individual_ref):
 
 def eligible_account_exists(individual_ref, released=None, excluded=None, fsp_types=None):
     return Exists(accounts_of(eligible_accounts(fsp_types, released, excluded), individual_ref))
+
+
+def _payroll_row(payroll):
+    cycle = payroll.payment_cycle
+    return {'id': str(payroll.id), 'name': payroll.name, 'channel': payroll.payment_method or None,
+            'payment_cycle_id': str(cycle.id) if cycle else None, 'payment_cycle_code': getattr(cycle, 'code', None),
+            'start_date': str(cycle.start_date) if cycle and cycle.start_date else None,
+            'end_date': str(cycle.end_date) if cycle and cycle.end_date else None}
 
 
 def fsp_code_of(fsp_name, cache):

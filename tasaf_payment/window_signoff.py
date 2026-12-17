@@ -288,21 +288,25 @@ def summary(payment_cycle_id):
     return result
 
 
-def windows_to_sign(user):
-    """Windows with approved payrolls and payees not yet on a paylist, each with what it would submit next."""
+def windows_to_sign(user, counts=True):
+    """Windows with approved payrolls and payees not yet on a paylist, each with what it would submit next.
+    counts=False: the same windows without their counts (None), so the page can show them at once."""
     from tasaf_payment.services import PaylistService
+    service = PaylistService(user)
     windows = {}
-    for payroll in PaylistService(user).payrolls_to_generate():
+    for payroll in (service.payrolls_to_generate() if counts else service.payrolls_with_payees_left()):
         cycle_id = payroll['payment_cycle_id']
         if not cycle_id:
             continue
-        window = windows.setdefault(cycle_id, {'payment_cycle_id': cycle_id, 'code': payroll['payment_cycle_code'],
-                                               'payrolls': [], 'ready': 0, 'payees_left': 0, 'amount_left': 0})
-        window['payrolls'].append({k: payroll[k] for k in ('id', 'name', 'channel', 'ready', 'payees_left',
-                                                           'amount_left')})
-        window['ready'] += payroll['ready']
-        window['payees_left'] += payroll['payees_left']
-        window['amount_left'] += float(payroll['amount_left'] or 0)
+        window = windows.setdefault(cycle_id, {
+            'payment_cycle_id': cycle_id, 'code': payroll['payment_cycle_code'], 'start_date': payroll['start_date'],
+            'end_date': payroll['end_date'], 'payrolls': [], 'ready': None, 'payees_left': None, 'amount_left': None})
+        window['payrolls'].append({k: payroll.get(k) for k in ('id', 'name', 'channel', 'ready', 'payees_left',
+                                                               'amount_left')})
+        if counts:
+            window['ready'] = (window['ready'] or 0) + payroll['ready']
+            window['payees_left'] = (window['payees_left'] or 0) + payroll['payees_left']
+            window['amount_left'] = (window['amount_left'] or 0) + float(payroll['amount_left'] or 0)
     for window in windows.values():
         kind, error = next_kind(window['payment_cycle_id'])
         window.update(next=kind, blocked=error)

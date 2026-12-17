@@ -307,8 +307,9 @@ class Query(graphene.ObjectType):
     )
 
     windows_to_sign = graphene.Field(
-        graphene.JSONString,
-        description="Payment windows with payees to submit for sign-off, and whether a main or top-up is next.",
+        graphene.JSONString, counts=graphene.Boolean(default_value=True),
+        description="Payment windows with payees to submit for sign-off, and whether a main or top-up is next; "
+                    "counts=false lists them without counting (fast).",
     )
     window_signoff_summary = graphene.Field(
         graphene.JSONString, payment_cycle_id=graphene.UUID(required=True),
@@ -1322,10 +1323,10 @@ class Query(graphene.ObjectType):
         payrolls = window_payrolls(payment_cycle_id) if payment_cycle_id else payroll_id
         return PaylistService(info.context.user).preview_generation(payrolls, batch_type, destination, fsp_code or None)
 
-    def resolve_windows_to_sign(self, info, **kwargs):
+    def resolve_windows_to_sign(self, info, counts=True, **kwargs):
         from tasaf_payment.window_signoff import windows_to_sign
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_generate_paylist_perms)
-        return windows_to_sign(info.context.user)
+        return windows_to_sign(info.context.user, counts)
 
     def resolve_window_signoff_summary(self, info, payment_cycle_id, **kwargs):
         from tasaf_payment.window_signoff import summary

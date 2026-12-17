@@ -2,7 +2,7 @@ from tasaf_payment.models import (Disbursement, DisbursementStatus, PaylistItem,
                                   VerificationStatus)
 from tasaf_payment.tests import test_disbursement_db as base
 from tasaf_payment.window_signoff import (DROPPED, HELD, KIND_KEY, MAIN, WindowSignoffService, awaiting_release,
-                                          next_kind, summary)
+                                          next_kind, summary, windows_to_sign)
 
 
 class WindowSignoffDbTest(base.DisbursementFixture):
@@ -63,6 +63,23 @@ class WindowSignoffDbTest(base.DisbursementFixture):
         Disbursement(code='DSB-TEST-TOPUP', payment_cycle_id=self.cycle_id, status=DisbursementStatus.RELEASED,
                      json_ext={KIND_KEY: 'TOPUP'}).save(username='Admin')
         self.assertEqual(next_kind(self.cycle_id), (None, 'tasaf_payment.error.window_topups_used'))
+
+    def test_the_quick_list_has_the_same_windows_without_counts(self):
+        def listed(counts):
+            return {w['payment_cycle_id']: w for w in windows_to_sign(self.maker, counts)}
+        full, quick = listed(True), listed(False)
+        self.assertIn(str(self.cycle_id), full)
+        self.assertEqual(set(full), set(quick))
+        for cycle_id, window in quick.items():
+            self.assertIsNone(window['ready'])
+            self.assertEqual((window['next'], window['blocked'], window['end_date']),
+                             (full[cycle_id]['next'], full[cycle_id]['blocked'], full[cycle_id]['end_date']))
+        self.submit()
+        full, quick = listed(True), listed(False)
+        self.assertEqual(set(full), set(quick))
+        if str(self.cycle_id) in quick:  # payees not ready stay behind, and the open sign-off blocks the window
+            self.assertEqual(quick[str(self.cycle_id)]['blocked'], 'tasaf_payment.error.window_signoff_open')
+            self.assertEqual(full[str(self.cycle_id)]['ready'], 0)
 
     def test_generate_by_payroll_is_replaced_by_the_window(self):
         from tasaf_payment.services import ALL_BATCH_TYPES, PaylistService
