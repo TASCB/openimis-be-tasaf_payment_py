@@ -4,6 +4,7 @@ A window has one main sign-off and at most `window_topups_max` top-ups."""
 import json
 import logging
 
+from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Count, Exists, OuterRef, Q, Sum
 from django.db.models.expressions import RawSQL
@@ -19,6 +20,8 @@ HELD, DROPPED, REMOVED = 'held_by_signer', 'dropped_at_release', 'removed_from_d
 # A payroll of the window with nothing to add is skipped; any other error stops the submission.
 NOTHING_TO_ADD = ('tasaf_payment.error.no_accepted_benefits', 'tasaf_payment.error.benefits_already_on_paylists',
                   'tasaf_payment.error.no_eligible_accounts', 'tasaf_payment.error.paa_all_held')
+# Set while a window's Submit for sign-off runs; expires if the worker dies mid-run.
+SUBMITTING, SUBMITTING_SECONDS = 'tasaf_payment:window_submitting:{}', 3600
 SENT_STATUSES = ('SUBMITTED', 'RECEIVED', 'ACCEPTED', 'SENT_TO_BANK', 'ACCEPTED_BY_BANK', 'PROCESSED_BY_BANK',
                  'REJECTED', 'CLOSED')
 
@@ -81,13 +84,22 @@ class WindowSignoffService:
 
     def prepare(self, payment_cycle_id):
         """Every approved payroll of the window into one disbursement of frozen paylists, sent for signing."""
-        from payment_cycle.models import PaymentCycle
         from tasaf_payment.closure import is_closed
+        if is_closed(payment_cycle_id):
+            return {'success': False, 'error': _("tasaf_payment.error.cycle_closed")}
+        key = SUBMITTING.format(payment_cycle_id)
+        if not cache.add(key, getattr(self.user, 'username', ''), SUBMITTING_SECONDS):
+            return {'success': False, 'error': _("tasaf_payment.error.window_submission_running")}
+        try:
+            return self._prepare(payment_cycle_id)
+        finally:
+            cache.delete(key)
+
+    def _prepare(self, payment_cycle_id):
+        from payment_cycle.models import PaymentCycle
         from tasaf_payment.models import Disbursement
         from tasaf_payment.services import ALL_BATCH_TYPES, PaylistService
 
-        if is_closed(payment_cycle_id):
-            return {'success': False, 'error': _("tasaf_payment.error.cycle_closed")}
         with transaction.atomic():
             # One submission per window at a time.
             if not PaymentCycle.objects.select_for_update().filter(id=payment_cycle_id).exists():
@@ -307,8 +319,11 @@ def windows_to_sign(user, counts=True):
             window['ready'] = (window['ready'] or 0) + payroll['ready']
             window['payees_left'] = (window['payees_left'] or 0) + payroll['payees_left']
             window['amount_left'] = (window['amount_left'] or 0) + float(payroll['amount_left'] or 0)
+    running = cache.get_many([SUBMITTING.format(i) for i in windows])
     for window in windows.values():
         kind, error = next_kind(window['payment_cycle_id'])
+        if SUBMITTING.format(window['payment_cycle_id']) in running:
+            error = 'tasaf_payment.error.window_submission_running'
         window.update(next=kind, blocked=error)
     return list(windows.values())
 

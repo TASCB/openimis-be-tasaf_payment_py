@@ -4,6 +4,7 @@ import logging
 import uuid
 from decimal import Decimal
 from datetime import datetime, timezone
+from collections import Counter
 from itertools import groupby, islice
 
 from django.db import transaction
@@ -601,33 +602,32 @@ class PaylistService:
                     return {'success': False, 'error': _("tasaf_payment.error.benefits_already_on_paylists")}
 
                 from tasaf_payment.paa import ensure_reviews
-                from tasaf_payment.payable import Hold, in_pay_order, resend_pairs, stages
-                from tasaf_payment.summary import code_of
+                from tasaf_payment.payable import Hold, in_pay_order, resend_pairs, resends_waiting, stages
                 cycle = getattr(locked, 'payment_cycle', None)
                 ensure_reviews(cycle)
                 hold, held_by_paa, fees = Hold.of(cycle), 0, {}
+                # Re-sends are made only from the Unapplied page; pair payees for them only when one is waiting.
+                waiting = destination == PaymentDestination.MUSE and resends_waiting(benefits)
                 for stage in stages(benefits, fsp_targets, fsp_code, codes):
                     kept = hold.keep(stage.chosen) if hold else stage.chosen
+                    # Read once in pay order: each pairing query costs seconds on a 50,000-payee payroll.
+                    rows = list(in_pay_order(kept).values_list('id', 'code', 'amount', '_account_id', '_fsp_name'))
                     if hold:
-                        held_by_paa += stage.chosen.count() - kept.count()
-                    if not kept.exists():
+                        held_by_paa += stage.chosen.count() - len(rows)
+                    if not rows:
                         continue
-                    # Re-sends are made only from the Unapplied page.
-                    origins = (self._unapplied_origins(resend_pairs(kept))
-                               if destination == PaymentDestination.MUSE else {})
+                    origins = self._unapplied_origins(resend_pairs(kept)) if waiting else {}
                     if resends_only:
-                        groups = [(MusePaymentType.UNAPPLIED, kept.filter(id__in=list(origins)))]
+                        groups = [(MusePaymentType.UNAPPLIED, [r for r in rows if r[0] in origins])]
                     else:
-                        groups = [(MusePaymentType.PAYMENT, kept.exclude(id__in=list(origins)) if origins else kept)]
+                        groups = [(MusePaymentType.PAYMENT, [r for r in rows if r[0] not in origins])]
 
                     for payment_type, payees in groups:
-                        # Per FSP (default), so each MUSE message carries a single provider.
-                        code = code_of(payees, '_fsp_name', codes, fsp_code_of) if per_fsp else Value('')
-                        payees = payees.annotate(_code=code)
-                        counts = dict(payees.order_by().values('_code').annotate(n=Count('id')).values_list('_code', 'n'))
-                        rows = in_pay_order(payees, first='_code').values_list(
-                            '_code', 'id', 'code', 'amount', '_account_id', '_fsp_name').iterator(chunk_size=2000)
-                        for code, group in groupby(rows, key=lambda row: row[0]):
+                        # Per FSP (default), so each MUSE message has one provider; a stable sort keeps pay order.
+                        coded = sorted(((fsp_code_of(r[4] or None, codes) if per_fsp else '',) + r for r in payees),
+                                       key=lambda row: row[0])
+                        counts = Counter(row[0] for row in coded)
+                        for code, group in groupby(coded, key=lambda row: row[0]):
                             group = (row[1:] for row in group)
                             count = counts[code]
                             size = min(max_size, count) if max_size else count

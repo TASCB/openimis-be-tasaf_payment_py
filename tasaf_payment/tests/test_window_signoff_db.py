@@ -81,6 +81,20 @@ class WindowSignoffDbTest(base.DisbursementFixture):
             self.assertEqual(quick[str(self.cycle_id)]['blocked'], 'tasaf_payment.error.window_signoff_open')
             self.assertEqual(full[str(self.cycle_id)]['ready'], 0)
 
+    def test_a_running_submission_blocks_the_window_and_clears_when_done(self):
+        from django.core.cache import cache
+        from tasaf_payment.window_signoff import SUBMITTING
+        key = SUBMITTING.format(self.cycle_id)
+        cache.set(key, 'someone', 60)
+        self.addCleanup(cache.delete, key)
+        result = WindowSignoffService(self.maker).prepare(self.cycle_id)
+        self.assertEqual(result['error'], 'tasaf_payment.error.window_submission_running')
+        listed = {w['payment_cycle_id']: w for w in windows_to_sign(self.maker, False)}
+        self.assertEqual(listed[str(self.cycle_id)]['blocked'], 'tasaf_payment.error.window_submission_running')
+        cache.delete(key)
+        self.submit()
+        self.assertIsNone(cache.get(key))
+
     def test_generate_by_payroll_is_replaced_by_the_window(self):
         from tasaf_payment.services import ALL_BATCH_TYPES, PaylistService
         result = PaylistService(self.maker).generate(self.payroll_id, ALL_BATCH_TYPES)
