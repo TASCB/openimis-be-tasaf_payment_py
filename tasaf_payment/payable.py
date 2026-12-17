@@ -84,13 +84,23 @@ class Hold:
                            _gb=account_field('group_beneficiary_id')).exclude(self.q)
 
 
-def resend_pairs(qs):
-    """[(benefit, account)] of the payees in qs with an earlier payment waiting for a re-send from the Unapplied page."""
+def _waiting_resends(benefits):
+    """Unapplied payments of these benefits waiting for a re-send from the Unapplied page."""
     from tasaf_payment.models import UNAPPLIED_ACTION_KEY, PaylistItem, PaylistItemStatus
     from tasaf_payment.unapplied import RESEND_ACTIONS
-    waiting = PaylistItem.objects.filter(
-        benefit_consumption_id__in=qs.values('id'), is_deleted=False, status=PaylistItemStatus.UNAPPLIED,
-        **{f'json_ext__{UNAPPLIED_ACTION_KEY}__action__in': list(RESEND_ACTIONS)}).values('benefit_consumption_id')
+    return PaylistItem.objects.filter(
+        benefit_consumption_id__in=benefits.values('id'), is_deleted=False, status=PaylistItemStatus.UNAPPLIED,
+        **{f'json_ext__{UNAPPLIED_ACTION_KEY}__action__in': list(RESEND_ACTIONS)})
+
+
+def resends_waiting(benefits):
+    """Cheap check before pairing payees with accounts."""
+    return _waiting_resends(benefits).exists()
+
+
+def resend_pairs(qs):
+    """[(benefit, account)] of the payees in qs with an earlier payment waiting for a re-send."""
+    waiting = _waiting_resends(qs).values('benefit_consumption_id')
     benefits = list(qs.filter(id__in=waiting))
     accounts = PaymentAccount.objects.in_bulk({b._account_id for b in benefits})
     return [(b, accounts[b._account_id]) for b in benefits]

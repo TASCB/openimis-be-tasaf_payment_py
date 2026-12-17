@@ -773,7 +773,7 @@ class PaylistService:
         from tasaf_payment.apps import TasafPaymentConfig
         from tasaf_payment.charges import ChargeError, gross_up
         from tasaf_payment.models import FspProfile
-        from tasaf_payment.payable import Hold, account_field, resend_pairs, stages
+        from tasaf_payment.payable import Hold, account_field, resend_pairs, resends_waiting, stages
         from tasaf_payment.reports import finish_rows
         from tasaf_payment.summary import household_of, provider_rows
         from tasaf_payment.unapplied import provider_changed, resend_origins
@@ -805,18 +805,17 @@ class PaylistService:
         cycle = getattr(Payroll.objects.filter(id=payroll_ids[0]).select_related('payment_cycle').first(),
                         'payment_cycle', None)
         hold = Hold.of(cycle)
+        # Pairing payees with accounts is the costly query: run it as few times as possible.
+        any_resend = destination == PaymentDestination.MUSE and resends_waiting(benefits)
         channels, per_fsp, warnings = [], {}, []
         net_total = gross_total = 0
         included = 0
 
         for stage in stages(benefits, targets, fsp_code, codes):
             fsp_codes.update(fsp_code_of(name, codes) for name in stage.names)
-            chosen = stage.chosen.count()
-            excluded['OTHER_FSP'] += stage.candidates.count() - chosen
             kept = hold.keep(stage.chosen) if hold else stage.chosen
-            excluded['PAA_REVIEW'] += chosen - kept.count() if hold else 0
             resends = []
-            if destination == PaymentDestination.MUSE:
+            if any_resend:
                 pairs = resend_pairs(kept)
                 origins = resend_origins([b.id for b, _ in pairs])
                 resends = [b.id for b, a in pairs if b.id in origins and not provider_changed(origins[b.id], a)]
@@ -824,7 +823,11 @@ class PaylistService:
             paid = (kept.exclude(id__in=resends) if resends else kept).annotate(_group_id=account_field('group_id'))
             rows = {code: row for (code,), row in provider_rows(
                 paid, fsp_name='_fsp_name', ext='json_ext', household=household_of('json_ext', '_group_id'),
-                net='amount', charge=Value(0), code_for=fsp_code_of, cache=codes).items()}
+                net='amount', charge=Value(0), code_for=fsp_code_of, cache=codes, names=stage.names).items()}
+            kept_count = sum(row['items'] for row in rows.values()) + len(resends)
+            chosen = stage.chosen.count() if hold else kept_count
+            excluded['OTHER_FSP'] += (stage.candidates.count() if fsp_code else chosen) - chosen
+            excluded['PAA_REVIEW'] += chosen - kept_count
             charges, no_band = {}, {}
             if charges_on:
                 for name, amount, count in (paid.order_by().values('_fsp_name', 'amount').annotate(n=Count('id'))
