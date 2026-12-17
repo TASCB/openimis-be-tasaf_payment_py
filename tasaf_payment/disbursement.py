@@ -10,6 +10,8 @@ from django.utils.translation import gettext as _
 logger = logging.getLogger(__name__)
 
 DOMAIN = 'tasaf_payment.Disbursement'
+# Last step of the sign-off flow: its approval is the Disbursement Manager's release.
+RELEASE_STEP = 'RELEASE'
 OPEN_REQUEST = ('PENDING', 'RETURNED')
 MAX_REMOVE = 5000
 
@@ -341,6 +343,7 @@ def _load(request_id):
 
 
 def on_approval_finalized(**kwargs):
+    released_by = None
     try:
         data = (kwargs.get('result') or {}).get('data') or {}
         if data.get('domain') != DOMAIN:
@@ -354,21 +357,32 @@ def on_approval_finalized(**kwargs):
         user = getattr(kwargs.get('cls_'), 'user', None) or inbound_audit_user(disbursement)
         decision = data.get('decision')
         if decision == 'APPROVED':
-            # The paylists wait for the Disbursement Manager's release (window_signoff.release).
             from tasaf_payment.events import emit_disbursement_event
             from tasaf_payment.window_signoff import signed_snapshot
             disbursement.status = DisbursementStatus.APPROVED
             disbursement.approved_at = _now()
             disbursement.json_ext = {**(disbursement.json_ext or {}), 'signed': signed_snapshot(disbursement)}
             disbursement.save(user=user)
-            paylists = disbursement.paylists.filter(is_deleted=False, status=PaylistStatus.PENDING_APPROVAL).count()
-            emit_disbursement_event(disbursement, 'approved', paylists=paylists)
-            logger.info("disbursement %s signed; waiting for release", disbursement.code)
+            last = req.steps.filter(is_deleted=False).order_by('-order').values_list('code', flat=True).first()
+            if last == RELEASE_STEP:
+                released_by = user
+            else:
+                # Requested before the release step: released from the Paylists page.
+                paylists = disbursement.paylists.filter(is_deleted=False,
+                                                        status=PaylistStatus.PENDING_APPROVAL).count()
+                emit_disbursement_event(disbursement, 'approved', paylists=paylists)
+                logger.info("disbursement %s signed; waiting for release", disbursement.code)
         elif decision in ('REJECTED', 'CANCELLED'):
             _mark_returned(disbursement, req, user)
     except Exception as exc:
         logger.error("tasaf_payment disbursement adapter failed", exc_info=exc)
         return [str(exc)]
+    if released_by is not None:
+        from tasaf_payment.window_signoff import WindowSignoffService
+        result = WindowSignoffService(released_by).release(disbursement.id)
+        if not result.get('success'):
+            # Raised so the approval engine rolls the decision back and the step stays open.
+            raise ValueError(result.get('error'))
 
 
 def on_returned_for_correction(**kwargs):

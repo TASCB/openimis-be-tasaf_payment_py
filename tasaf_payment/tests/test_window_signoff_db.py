@@ -25,7 +25,6 @@ class WindowSignoffDbTest(base.DisbursementFixture):
         # This window holds only the test payroll.
         Payroll.objects.filter(payment_cycle_id=cycle.id).exclude(id=self.payroll_id).update(status='REJECTED')
         Payroll.objects.filter(id=self.payroll_id).update(payment_cycle_id=cycle.id)
-        self.releaser = base._user('tz_finance') or base._user('Admin')
 
     def submit(self):
         with self.captureOnCommitCallbacks(execute=False):
@@ -33,9 +32,10 @@ class WindowSignoffDbTest(base.DisbursementFixture):
         self.assertTrue(result['success'], result.get('error'))
         return Disbursement.objects.get(id=result['disbursement_id'])
 
-    def sign_all(self, disbursement):
-        for user in (self.auditor, self.dp, self.ed, self.dfa):
-            self.assertTrue(self.sign(user, disbursement)['success'])
+    def sign_all(self, disbursement, release=True):
+        for user in (self.auditor, self.dp, self.ed, self.dfa) + ((self.releaser,) if release else ()):
+            with self.captureOnCommitCallbacks(execute=False):
+                self.assertTrue(self.sign(user, disbursement)['success'])
 
     def release(self, disbursement):
         with self.captureOnCommitCallbacks(execute=False):
@@ -102,14 +102,13 @@ class WindowSignoffDbTest(base.DisbursementFixture):
 
     def test_release_drops_payees_no_longer_eligible_and_never_replaces_them(self):
         disbursement = self.submit()
-        self.sign_all(disbursement)
+        self.sign_all(disbursement, release=False)
         item = PaylistItem.objects.filter(paylist__disbursement=disbursement, is_deleted=False).first()
-        signed = disbursement.json_ext['signed']['payees']
+        signed = PaylistItem.objects.filter(paylist__disbursement=disbursement, is_deleted=False).count()
         PaymentAccount.objects.filter(id=item.payment_account_id).update(verification_status=VerificationStatus.FAILED)
-        self.assertIn(str(disbursement.id), [r['id'] for r in awaiting_release()])
-        result = self.release(disbursement)
+        with self.captureOnCommitCallbacks(execute=False):
+            self.assertTrue(self.sign(self.releaser, disbursement)['success'])
         self.assertNotIn(str(disbursement.id), [r['id'] for r in awaiting_release()])
-        self.assertTrue(result['success'], result.get('error'))
         same_account = PaylistItem.objects.filter(paylist__disbursement=disbursement,
                                                   payment_account_id=item.payment_account_id)
         self.assertFalse(same_account.filter(is_deleted=False).exists())
@@ -126,11 +125,19 @@ class WindowSignoffDbTest(base.DisbursementFixture):
         self.sign(self.auditor, disbursement)
         self.assertEqual(self.release(disbursement)['error'], 'tasaf_payment.error.disbursement_not_signed')
 
+    def test_a_signoff_requested_before_the_release_step_is_released_from_the_paylists_page(self):
+        self.use_flow(release_step=False)
+        disbursement = self.submit()
+        self.sign_all(disbursement, release=False)
+        self.assertIn(str(disbursement.id), [r['id'] for r in awaiting_release()])
+        self.assertTrue(self.release(disbursement)['success'])
+        self.assertEqual(disbursement.status, DisbursementStatus.RELEASED)
+        self.assertNotIn(str(disbursement.id), [r['id'] for r in awaiting_release()])
+
     def test_whoever_released_the_batches_cannot_submit_them(self):
         from tasaf_payment.services import PaylistService
         disbursement = self.submit()
         self.sign_all(disbursement)
-        self.release(disbursement)
         paylist = disbursement.paylists.filter(status=PaylistStatus.APPROVED).first()
         result = PaylistService(self.releaser).submit(str(paylist.uuid))
         self.assertEqual(result['error'], 'tasaf_payment.error.releaser_cannot_submit')

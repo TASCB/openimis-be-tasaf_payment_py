@@ -43,6 +43,9 @@ class DisbursementFixture(TestCase):
         for user, role in zip((self.dp, self.ed, self.dfa), SIGNERS):
             _give_role(user, role)
         _give_role(self.maker, 'PCT Manager')
+        self.releaser = _user('tz_finance') or _user('Admin')
+        _give_role(self.releaser, 'Disbursement Manager')
+        self.use_flow(release_step=True)
         Paylist.objects.filter(payroll_id=self.payroll_id).update(status=PaylistStatus.REJECTED_AT_APPROVAL)
         Payroll.objects.filter(id=self.payroll_id).update(status='APPROVE_FOR_PAYMENT')
         items = PaylistItem.objects.filter(paylist__payroll_id=self.payroll_id, is_deleted=False)
@@ -51,6 +54,19 @@ class DisbursementFixture(TestCase):
             verification_status=VerificationStatus.VERIFIED, pre_audit_status=PreAuditStatus.PASSED)
 
     # ---- helpers ------------------------------------------------------------------------
+    def use_flow(self, release_step):
+        """The sign-off flow as seeded from code; without the release step it is the flow before 12-17."""
+        from approval.apps import DEFAULT_FLOWS, _flow_config
+        from approval.models import ApprovalFlow
+        from core.models import Role
+        from tasaf_payment.disbursement import RELEASE_STEP, flow_code
+        roles = {r.name: r.id for r in Role.objects.filter(validity_to__isnull=True).order_by('id')}
+        flow = next(f for f in DEFAULT_FLOWS if f['code'] == 'DISBURSEMENT_APPROVAL')
+        config = _flow_config(flow, roles)
+        if not release_step:
+            config['steps'] = [step for step in config['steps'] if step['code'] != RELEASE_STEP]
+        ApprovalFlow.objects.filter(code=flow_code()).update(config=config, is_active=True)
+
     def generate(self):
         with self.captureOnCommitCallbacks(execute=False):
             result = PaylistService(self.maker).generate_sync(self.payroll_id, ALL_BATCH_TYPES, None, 'MUSE')
@@ -138,16 +154,30 @@ class DisbursementDbTest(DisbursementFixture):
         req = self.request(disbursement)
         self.assertEqual([s.label for s in req.steps.order_by('order')],
                          ['Internal Audit clearance', 'Director of Programs', 'Executive Director',
-                          'Director of Finance and Administration'])
+                          'Director of Finance and Administration', 'Disbursement Manager release'])
 
-    def test_audit_clearance_then_three_signatures_wait_for_the_release(self):
+    def test_the_disbursement_manager_releases_from_the_inbox_after_the_signatures(self):
+        disbursement = self.generate()
+        for user in (self.auditor, self.dp, self.ed, self.dfa):
+            self.assertTrue(self.sign(user, disbursement)['success'])
+        self.assertEqual(disbursement.status, DisbursementStatus.PENDING_APPROVAL)
+        self.assertEqual(set(disbursement.paylists.values_list('status', flat=True)), {PaylistStatus.PENDING_APPROVAL})
+        with self.captureOnCommitCallbacks(execute=False):
+            self.assertTrue(self.sign(self.releaser, disbursement)['success'])
+        self.assertEqual(disbursement.status, DisbursementStatus.RELEASED)
+        self.assertEqual(disbursement.json_ext['released']['by'], self.releaser.username)
+        self.assertEqual(set(disbursement.paylists.filter(is_deleted=False).values_list('status', flat=True)),
+                         {PaylistStatus.APPROVED})
+        self.assertEqual(disbursement.json_ext['signed']['payees'],
+                         PaylistItem.objects.filter(paylist__disbursement=disbursement, is_deleted=False).count())
+
+    def test_a_request_made_before_the_release_step_waits_for_the_paylists_page(self):
+        self.use_flow(release_step=False)
         disbursement = self.generate()
         for user in (self.auditor, self.dp, self.ed, self.dfa):
             self.assertTrue(self.sign(user, disbursement)['success'])
         self.assertEqual(disbursement.status, DisbursementStatus.APPROVED)
         self.assertEqual(set(disbursement.paylists.values_list('status', flat=True)), {PaylistStatus.PENDING_APPROVAL})
-        self.assertEqual(disbursement.json_ext['signed']['payees'],
-                         PaylistItem.objects.filter(paylist__disbursement=disbursement, is_deleted=False).count())
 
     def test_only_the_current_signer_sees_the_decision(self):
         from types import SimpleNamespace
@@ -163,17 +193,17 @@ class DisbursementDbTest(DisbursementFixture):
         self.sign(self.dp, disbursement)
         self.assertEqual([can(u) for u in (self.dp, self.ed)], [False, True])
 
-    def test_the_last_signature_tells_the_submitter(self):
+    def test_the_release_tells_the_submitter(self):
         from unittest import mock
         disbursement = self.generate()
         with mock.patch('tasaf_payment.events.emit_disbursement_event') as emit:
-            for user in (self.auditor, self.dp, self.ed):
+            for user in (self.auditor, self.dp, self.ed, self.dfa):
                 self.sign(user, disbursement)
             emit.assert_not_called()
-            self.sign(self.dfa, disbursement)
+            self.sign(self.releaser, disbursement)
         emit.assert_called_once()
-        self.assertEqual(emit.call_args.args[1], 'approved')
-        self.assertEqual(emit.call_args.kwargs['paylists'], disbursement.paylists.count())
+        self.assertEqual(emit.call_args.args[1], 'released')
+        self.assertEqual(emit.call_args.kwargs['paylists'], disbursement.paylists.filter(is_deleted=False).count())
 
     def test_each_step_is_its_signer_roles_only(self):
         disbursement = self.generate()
