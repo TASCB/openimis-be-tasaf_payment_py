@@ -101,14 +101,16 @@ class PaymentAccountGQLType(DjangoObjectType):
     recipient_name = graphene.String()
     first_payment_check = graphene.String(description="DONE, DUE, PAID or IN_PAYMENT")
     last_request = graphene.JSONString()
-    household_location = graphene.String(description="Village and district of the household")
+    household_village = graphene.String(description="Village of the household")
+    household_district = graphene.String(description="District of the household")
 
-    def resolve_household_location(root, info):
-        village = root.group_beneficiary.group.location if root.group_beneficiary_id else None
-        if not village:
-            return None
-        ward = village.parent
-        return f'{village.name}, {ward.parent.name}' if ward and ward.parent else village.name
+    def resolve_household_village(root, info):
+        village = _village(root)
+        return village.name if village else None
+
+    def resolve_household_district(root, info):
+        ward = getattr(_village(root), 'parent', None)
+        return ward.parent.name if ward and ward.parent else None
 
     def resolve_last_request(root, info):
         return last_request(root)
@@ -169,6 +171,10 @@ ITEM_STATES = {'PENDING': 'WAITING', 'ANSWERED': 'ANSWERED', 'RELEASED': 'NOT_SE
 
 # megabytes on a big request; never read per item
 REQUEST_BODIES = ('request__request_body', 'request__ack_body', 'request__response_body')
+
+
+def _village(account):
+    return account.group_beneficiary.group.location if account.group_beneficiary_id else None
 
 
 def _request_items(account, attr, related):
