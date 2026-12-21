@@ -6,7 +6,7 @@ from tasaf_payment.models import (Disbursement, DisbursementStatus, Paylist, Pay
                                   PaymentAccount, PreAuditStatus, VerificationStatus)
 from tasaf_payment.services import ALL_BATCH_TYPES, PaylistService, not_on_a_paylist
 
-AUDITOR = 'Internal Auditor'
+AUDITOR = 'Disbursement Signer - DIA'
 SIGNERS = ('Disbursement Signer - Director of Programs', 'Disbursement Signer - Executive Director',
            'Disbursement Signer - DFA')
 
@@ -192,6 +192,18 @@ class DisbursementDbTest(DisbursementFixture):
         self.assertEqual([can(u) for u in (self.auditor, self.dp, self.ed)], [False, True, False])
         self.sign(self.dp, disbursement)
         self.assertEqual([can(u) for u in (self.dp, self.ed)], [False, True])
+
+    def test_an_internal_auditor_without_the_dia_role_cannot_clear(self):
+        auditor = _user('tz_council')
+        if not auditor:
+            self.skipTest('needs the tz_council test user')
+        from core.models import Role
+        _give_role(auditor, 'Internal Auditor')
+        disbursement = self.generate()
+        first = self.request(disbursement).steps.get(order=1)
+        self.assertEqual(Role.objects.get(id=first.assigned_role_id).name, AUDITOR)
+        self.assertFalse(self.sign(auditor, disbursement)['success'])
+        self.assertTrue(self.sign(self.auditor, disbursement)['success'])
 
     def test_the_release_tells_the_submitter(self):
         from unittest import mock

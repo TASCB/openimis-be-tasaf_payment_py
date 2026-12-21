@@ -68,7 +68,7 @@ DEFAULT_CONFIG = {
     "disbursement_approval_flow": "DISBURSEMENT_APPROVAL",
     "pct_creation_approval_flow": "PCT_CREATION_APPROVAL",
     # Signers whose step may hold districts or households out of a disbursement (role names).
-    "disbursement_hold_roles": ["Internal Auditor", "Disbursement Signer - DFA"],
+    "disbursement_hold_roles": ["Disbursement Signer - DIA", "Disbursement Signer - DFA"],
     # Sign-offs a payment window may have after its main one.
     "window_topups_max": 1,
     # SEND: real GovESB send. RECORD_ONLY: demo servers without GovESB — marks SUBMITTED unsent.
