@@ -605,6 +605,10 @@ class Query(graphene.ObjectType):
 
     # ── Dashboard summary (counts + amounts in one query) ─────────────────────
     payment_dashboard_summary = graphene.Field(PaymentDashboardSummaryGQLType)
+    payment_dashboard_money = graphene.Field(
+        graphene.JSONString, payment_cycle_id=graphene.UUID(),
+        description="Money for one payment window (default: the newest that sent money) and the last six windows.",
+    )
     payment_account_status_counts = graphene.List(DashboardAccountStatGQLType)
 
     # ─── Resolvers ───────────────────────────────────────────────────────────
@@ -899,6 +903,11 @@ class Query(graphene.ObjectType):
             TasafPaymentConfig.gql_pre_audit_search_perms,
         ])
         return _account_status_counts()
+
+    def resolve_payment_dashboard_money(self, info, payment_cycle_id=None, **kwargs):
+        from tasaf_payment.dashboard_money import money
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_dashboard_perms)
+        return money(info.context.user, payment_cycle_id)
 
     def resolve_payment_dashboard_summary(self, info, **kwargs):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_dashboard_perms)
