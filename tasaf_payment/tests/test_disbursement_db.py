@@ -257,6 +257,21 @@ class DisbursementDbTest(DisbursementFixture):
         self.assertEqual(disbursement.status, DisbursementStatus.PENDING_APPROVAL)
         self.assertEqual(self.request(disbursement).current_step_order, 1)
 
+    def test_the_auditor_sees_and_hears_why_a_later_signer_rejected(self):
+        from notifications.models import Notification
+        from tasaf_payment.disbursement import DisbursementService, returns
+        disbursement = self.generate()
+        self.sign(self.auditor, disbursement)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.sign(self.dp, disbursement, approve=False, comment='Remove the P3 duplicates')
+        self.assertTrue(DisbursementService(self.maker).resubmit(disbursement.id)['success'])
+        self.assertEqual([(r['decision'], r['comment']) for r in returns(disbursement)],
+                         [('REJECTED', 'Remove the P3 duplicates')])
+        notice = Notification.objects.filter(recipient=self.auditor, type__code='approval.stopped_after_you').first()
+        self.assertIsNotNone(notice)
+        self.assertIn('Remove the P3 duplicates', notice.body)
+        self.assertFalse(Notification.objects.filter(recipient=self.dp, type__code='approval.stopped_after_you'))
+
     def test_removed_payees_free_their_benefits(self):
         from tasaf_payment.disbursement import DisbursementService
         disbursement = self.generate()

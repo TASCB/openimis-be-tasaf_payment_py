@@ -318,6 +318,10 @@ class Query(graphene.ObjectType):
     disbursements_awaiting_release = graphene.Field(
         graphene.JSONString, description="Signed disbursements waiting for the Disbursement Manager's release.",
     )
+    disbursement_returns = graphene.Field(
+        graphene.JSONString, disbursement_id=graphene.UUID(required=True),
+        description="Every earlier rejection or return of this disbursement, oldest first.",
+    )
     disbursement_hold_options = graphene.Field(
         graphene.JSONString, disbursement_id=graphene.UUID(required=True),
         description="Whether this signer may hold payees now, and the districts of the disbursement.",
@@ -1340,6 +1344,11 @@ class Query(graphene.ObjectType):
         from tasaf_payment.window_signoff import awaiting_release
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_release_disbursement_perms)
         return awaiting_release()
+
+    def resolve_disbursement_returns(self, info, disbursement_id, **kwargs):
+        from tasaf_payment.disbursement import returns
+        disbursement, items = Query._disbursement_items(info, disbursement_id)
+        return returns(disbursement) if disbursement and items.exists() else None
 
     def resolve_disbursement_hold_options(self, info, disbursement_id, **kwargs):
         from tasaf_payment.models import Disbursement

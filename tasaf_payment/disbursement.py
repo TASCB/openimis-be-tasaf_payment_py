@@ -333,6 +333,17 @@ def _mark_returned(disbursement, req, user):
     logger.info("disbursement %s returned to PCT-M", disbursement.code)
 
 
+def returns(disbursement):
+    from approval.models import ApprovalDecision
+    rows = (ApprovalDecision.objects
+            .filter(step__approval_request__object_id=str(disbursement.id),
+                    step__approval_request__flow__domain=DOMAIN, decision__in=('REJECTED', 'RETURNED'),
+                    is_deleted=False)
+            .select_related('step', 'approver__i_user').order_by('decided_at'))
+    return [{'decision': d.decision, 'step': d.step.label or d.step.code, 'by': _person(d.approver),
+             'at': d.decided_at.isoformat() if d.decided_at else None, 'comment': d.comment or ''} for d in rows]
+
+
 def _load(request_id):
     from approval.models import ApprovalRequest
     from tasaf_payment.models import Disbursement
