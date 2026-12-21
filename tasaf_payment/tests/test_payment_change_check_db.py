@@ -45,7 +45,7 @@ class PaymentChangeCheckDbTest(TestCase):
             self.skipTest('needs tz_paaf, tz_tmo, tz_auditor and a Monduli bank account with no payment in flight')
         _give_rights(self.maker, 'PAA Facilitator', [290203])
         _give_rights(self.tmo, 'TMO', [290501, 290502, 290504])
-        _give_rights(self.hq, 'HQ approver (test)', [290501, 290503])
+        _give_rights(self.hq, 'HQ approver (test)', [290501, 290505])
         UserDistrict.objects.get_or_create(user=self.hq.i_user,
                                            location=self.account.group_beneficiary.group.location.parent.parent,
                                            validity_to=None, defaults={'audit_user_id': 1})
