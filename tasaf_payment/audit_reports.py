@@ -92,29 +92,6 @@ def _outstanding(user, date_from, date_to, search):
     }
 
 
-def _account_changes(user, date_from, date_to, search):
-    from case_management.models import PaymentChangeAudit
-    from tasaf_payment.masking import json_for
-    qs = _dates(PaymentChangeAudit.objects.filter(is_deleted=False), 'date_created', date_from, date_to)
-    if search:
-        qs = qs.filter(Q(group_beneficiary__group__code__icontains=search) | Q(reason_text__icontains=search)
-                       | Q(user_created__username__icontains=search))
-    qs = qs.order_by('-date_created').values(
-        'date_created', 'group_beneficiary__group__code', 'change_type', 'is_material', 'reason_code',
-        'reason_text', 'channel', 'changed_fields', 'user_created__username')
-
-    def row(r):
-        fields = json_for(user, r['changed_fields'] or {})
-        changes = '; '.join(
-            f"{k}: {(v or {}).get('before', '')} → {(v or {}).get('after', '')}" if isinstance(v, dict) else k
-            for k, v in (fields.items() if isinstance(fields, dict) else []))
-        return {'at': _iso(r['date_created']), 'hhid': r['group_beneficiary__group__code'],
-                'change': r['change_type'], 'material': r['is_material'],
-                'reason': ' — '.join(x for x in (r['reason_code'], r['reason_text']) if x),
-                'channel': r['channel'], 'fields': changes, 'user': r['user_created__username']}
-    return qs, row
-
-
 def _rights_roles(user, date_from, date_to, search):
     from core.models import RoleRight, UserRole
 
@@ -141,8 +118,6 @@ REPORTS = {
     'approvals': (_approvals, ['at', 'flow', 'item', 'step', 'decision', 'user', 'comment', 'request_status']),
     'closure': (_closure, ['at', 'cycle', 'event', 'user', 'note']),
     'outstanding': (_outstanding, ['cycle', 'paylist', 'generated', 'hhid', 'fsp', 'account', 'amount', 'state']),
-    'accountChanges': (_account_changes, ['at', 'hhid', 'change', 'material', 'reason', 'channel', 'fields',
-                                          'user']),
     'rightsRoles': (_rights_roles, ['at', 'change', 'subject', 'object', 'by']),
 }
 
@@ -165,20 +140,32 @@ def _logins(rows):
     return rows
 
 
-def report_page(user, kind, date_from=None, date_to=None, search=None, page=0, page_size=25):
-    qs, row, columns = _query(user, kind, date_from, date_to, search)
+def page_of(rows, columns, page=0, page_size=25, finish=None):
+    """One page of a queryset or list as {columns, total, rows}; ``finish`` post-processes the page's rows."""
     page_size = max(1, min(int(page_size or 25), MAX_PAGE))
     start = max(0, int(page or 0)) * page_size
-    return {'columns': columns, 'total': qs.count(),
-            'rows': _logins([row(r) for r in qs[start:start + page_size]])}
+    total = len(rows) if isinstance(rows, list) else rows.count()
+    return {'columns': columns, 'total': total, 'rows': (finish or list)(list(rows[start:start + page_size]))}
 
 
-def report_csv(user, kind, date_from=None, date_to=None, search=None):
+def export_limit():
     from tasaf_payment.apps import TasafPaymentConfig
-    limit = int(TasafPaymentConfig.audit_report_export_limit or 50000)
-    qs, row, columns = _query(user, kind, date_from, date_to, search)
+    return int(TasafPaymentConfig.audit_report_export_limit or 50000)
+
+
+def csv_text(rows, columns):
     out = io.StringIO()
     writer = csv.DictWriter(out, fieldnames=columns, extrasaction='ignore')
     writer.writeheader()
-    writer.writerows(_logins([row(r) for r in qs[:limit]]))
+    writer.writerows(rows)
     return out.getvalue()
+
+
+def report_page(user, kind, date_from=None, date_to=None, search=None, page=0, page_size=25):
+    qs, row, columns = _query(user, kind, date_from, date_to, search)
+    return page_of(qs, columns, page, page_size, lambda page_rows: _logins([row(r) for r in page_rows]))
+
+
+def report_csv(user, kind, date_from=None, date_to=None, search=None):
+    qs, row, columns = _query(user, kind, date_from, date_to, search)
+    return csv_text(_logins([row(r) for r in qs[:export_limit()]]), columns)
