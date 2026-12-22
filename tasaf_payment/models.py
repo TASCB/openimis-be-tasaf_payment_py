@@ -401,6 +401,64 @@ class PaaReviewExclusion(HistoryModel):
         db_table = 'tasaf_PaaReviewExclusion'
 
 
+class PreAuditFindingStatus(models.TextChoices):
+    WITH_PCT = 'WITH_PCT', _("WITH_PCT")
+    CORRECTED = 'CORRECTED', _("CORRECTED")
+    SENT_BACK = 'SENT_BACK', _("SENT_BACK")
+    ACCEPTED = 'ACCEPTED', _("ACCEPTED")
+    EXCLUDED = 'EXCLUDED', _("EXCLUDED")
+
+
+PRE_AUDIT_OPEN = (PreAuditFindingStatus.WITH_PCT, PreAuditFindingStatus.CORRECTED, PreAuditFindingStatus.SENT_BACK)
+PRE_AUDIT_HELD = PRE_AUDIT_OPEN + (PreAuditFindingStatus.EXCLUDED,)
+
+
+class PreAuditFinding(HistoryModel):
+    payment_cycle = models.ForeignKey('payment_cycle.PaymentCycle', on_delete=models.DO_NOTHING,
+                                      related_name='pre_audit_findings')
+    kind = models.CharField(max_length=40)
+    key = models.CharField(max_length=255)
+    detail = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=20, choices=PreAuditFindingStatus.choices,
+                              default=PreAuditFindingStatus.WITH_PCT)
+
+    class Meta:
+        db_table = 'tasaf_PreAuditFinding'
+        indexes = [models.Index(fields=['payment_cycle', 'status'], name='tasaf_paf_cycle_status_idx')]
+        constraints = [models.UniqueConstraint(
+            fields=['payment_cycle', 'kind', 'key'], name='tasaf_paf_one_open_finding',
+            condition=models.Q(is_deleted=False, status__in=[str(s) for s in PRE_AUDIT_OPEN]))]
+
+
+class PreAuditFindingHousehold(HistoryModel):
+    finding = models.ForeignKey(PreAuditFinding, on_delete=models.DO_NOTHING, related_name='households')
+    group = models.ForeignKey('individual.Group', on_delete=models.DO_NOTHING, related_name='pre_audit_findings')
+    hhid = models.CharField(max_length=255, blank=True, default='')
+
+    class Meta:
+        db_table = 'tasaf_PreAuditFindingHousehold'
+
+
+class PreAuditFindingMessage(HistoryModel):
+    finding = models.ForeignKey(PreAuditFinding, on_delete=models.DO_NOTHING, related_name='messages')
+    action = models.CharField(max_length=20)
+    note = models.TextField(blank=True, default='')
+
+    class Meta:
+        db_table = 'tasaf_PreAuditFindingMessage'
+
+
+class PreAuditAttachment(HistoryModel):
+    message = models.ForeignKey(PreAuditFindingMessage, on_delete=models.DO_NOTHING, related_name='attachments')
+    file = models.FileField(upload_to='tasaf_payment/pre_audit/%Y/%m/')
+    file_name = models.CharField(max_length=255)
+    file_type = models.CharField(max_length=100, blank=True, default='')
+    size = models.IntegerField(default=0)
+
+    class Meta:
+        db_table = 'tasaf_PreAuditAttachment'
+
+
 class Paylist(HistoryBusinessModel):
     """Dispatch batch sent to MUSE; one payroll may give several (BANK and MNO, split by size)."""
     payroll = models.ForeignKey(

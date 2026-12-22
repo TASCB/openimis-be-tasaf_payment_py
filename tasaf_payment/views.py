@@ -235,3 +235,42 @@ def account_check_upload(request):
     except AccountCheckError as exc:
         return Response({'success': False, 'error': str(exc)}, status=_status.HTTP_400_BAD_REQUEST)
     return Response({'success': True, **summary(job)})
+
+
+# ── Pre-audit findings: send, answer, review (with attachments) ─────────────
+
+@api_view(['POST'])
+@parser_classes([MultiPartParser])
+@permission_classes([check_user_rights(TasafPaymentConfig.gql_pre_audit_search_perms or ['270202'])])
+def pre_audit_findings(request):
+    import json
+    from tasaf_payment import findings as service
+    files = request.FILES.getlist('files')
+    data = request.data
+    try:
+        ids = json.loads(data.get('finding_ids') or '[]')
+        action = data.get('action')
+        if action == service.SENT:
+            result = service.send(request.user, data.get('payment_cycle_id'), json.loads(data.get('items') or '[]'),
+                                  data.get('note', ''), files)
+        elif action == service.CORRECTED:
+            result = service.answer(request.user, ids, data.get('note', ''), files)
+        else:
+            result = service.review(request.user, ids, action, data.get('note', ''), files)
+    except (ValueError, service.FindingError) as exc:
+        return Response({'success': False, 'error': str(exc)}, status=_status.HTTP_400_BAD_REQUEST)
+    return Response({'success': True, **result})
+
+
+@api_view(['GET'])
+@permission_classes([check_user_rights(TasafPaymentConfig.gql_pre_audit_search_perms or ['270202'])])
+def pre_audit_attachment(request, attachment_id):
+    from django.http import FileResponse, Http404
+    from tasaf_payment.findings import attachment
+    found = attachment(attachment_id)
+    if found is None or not found.file:
+        raise Http404
+    try:
+        return FileResponse(found.file.open('rb'), as_attachment=True, filename=found.file_name)
+    except FileNotFoundError:
+        raise Http404

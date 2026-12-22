@@ -171,3 +171,21 @@ def emit_disbursement_event(disbursement, event, **details):
             if isinstance(result, Exception):
                 logger.warning("disbursement_event receiver %s failed: %s", receiver, result)
     transaction.on_commit(send)
+
+
+# kwargs: event ('SENT' | 'CORRECTED' | 'SENT_BACK' | 'ACCEPTED' | 'EXCLUDED'), payment_cycle_id, findings,
+# recipients (users to tell; empty = the type's audience)
+pre_audit_event = Signal()
+
+
+def emit_pre_audit_event(event, payment_cycle_id, findings, recipients):
+    if not pre_audit_event.has_listeners():
+        return
+
+    def send():
+        for receiver, result in pre_audit_event.send_robust(sender=None, event=event, findings=findings,
+                                                            payment_cycle_id=payment_cycle_id,
+                                                            recipients=recipients):
+            if isinstance(result, Exception):
+                logger.warning("pre_audit_event receiver %s failed: %s", receiver, result)
+    transaction.on_commit(send)

@@ -452,6 +452,18 @@ class Query(graphene.ObjectType):
                                           location_id=graphene.Int(), kind=graphene.String(),
                                           search=graphene.String(), offset=graphene.Int(), limit=graphene.Int(),
                                           refresh=graphene.Boolean())
+    pre_audit_findings = graphene.Field(graphene.JSONString, payment_cycle_id=graphene.UUID(required=True),
+                                        status=graphene.String(), kind=graphene.String(), search=graphene.String(),
+                                        offset=graphene.Int(), limit=graphene.Int(),
+                                        description="Findings sent to PCT for one window, with counts by status")
+    pre_audit_finding = graphene.Field(graphene.JSONString, id=graphene.UUID(required=True),
+                                       description="One finding with its messages and attachments")
+    pre_audit_finding_keys = graphene.Field(graphene.JSONString, payment_cycle_id=graphene.UUID(required=True),
+                                            description="Newest finding per kind:key, for the check lists")
+    pre_audit_data_updates = graphene.Field(graphene.JSONString, payment_cycle_id=graphene.UUID(required=True),
+                                            location_id=graphene.Int(), status=graphene.String(),
+                                            search=graphene.String(), offset=graphene.Int(), limit=graphene.Int(),
+                                            description="Case-management updates of the window's households")
     cycle_closure = graphene.Field(graphene.JSONString, payment_cycle_id=graphene.UUID(required=True),
                                    description="Closure status, checklist and history of one payment cycle")
     cycle_closures = graphene.Field(graphene.JSONString, description="Recent payment cycles with closure status")
@@ -1062,6 +1074,30 @@ class Query(graphene.ObjectType):
         from tasaf_payment.compliance import export_compliance
         return export_compliance(info.context.user, payment_cycle_id, status=status or None,
                                  location_id=location_id)
+
+    def resolve_pre_audit_findings(self, info, payment_cycle_id, status=None, kind=None, search=None, offset=None,
+                                   limit=None, **kwargs):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_pre_audit_search_perms)
+        from tasaf_payment.findings import findings_page
+        return findings_page(payment_cycle_id, status=status or None, kind=kind or None, search=search or None,
+                             offset=max(offset or 0, 0), limit=min(max(limit or 50, 1), 500))
+
+    def resolve_pre_audit_finding(self, info, id, **kwargs):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_pre_audit_search_perms)
+        from tasaf_payment.findings import finding_detail
+        return finding_detail(id)
+
+    def resolve_pre_audit_finding_keys(self, info, payment_cycle_id, **kwargs):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_pre_audit_search_perms)
+        from tasaf_payment.findings import finding_keys
+        return finding_keys(payment_cycle_id)
+
+    def resolve_pre_audit_data_updates(self, info, payment_cycle_id, location_id=None, status=None, search=None,
+                                       offset=None, limit=None, **kwargs):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_pre_audit_search_perms)
+        from tasaf_payment.findings import data_updates
+        return data_updates(payment_cycle_id, location_id=location_id, status=status or None, search=search or None,
+                            offset=max(offset or 0, 0), limit=min(max(limit or 50, 1), 500))
 
     def resolve_pre_audit_duplicates(self, info, payment_cycle_id, location_id=None, kind=None, search=None,
                                      offset=None, limit=None, refresh=False, **kwargs):

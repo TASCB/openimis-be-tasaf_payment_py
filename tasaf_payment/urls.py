@@ -6,6 +6,8 @@ from tasaf_payment.views import (
     GepgMessageView,
     TipsMessageView,
     account_check_upload,
+    pre_audit_attachment,
+    pre_audit_findings,
 )
 
 urlpatterns = [
@@ -27,6 +29,8 @@ urlpatterns = [
         name='muse-message',
     ),
     path('account_check/upload/', account_check_upload, name='account-check-upload'),
+    path('pre_audit/findings/', pre_audit_findings, name='pre-audit-findings'),
+    path('pre_audit/attachment/<uuid:attachment_id>/', pre_audit_attachment, name='pre-audit-attachment'),
     path(
         'gepg/message/',
         GepgMessageView.as_view(),

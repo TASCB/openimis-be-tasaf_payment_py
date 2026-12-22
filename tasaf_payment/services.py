@@ -600,6 +600,8 @@ class PaylistService:
                 skipped_on_paylist = accepted.count() - benefits.count()
                 if not benefits.exists():
                     return {'success': False, 'error': _("tasaf_payment.error.benefits_already_on_paylists")}
+                from tasaf_payment.findings import without_held
+                benefits, held_by_pre_audit = without_held(benefits, getattr(locked, 'payment_cycle', None))
 
                 from tasaf_payment.paa import ensure_reviews
                 from tasaf_payment.payable import Hold, in_pay_order, resend_pairs, resends_waiting, stages
@@ -684,6 +686,8 @@ class PaylistService:
                 if not created:
                     if held_by_paa:
                         return {'success': False, 'error': _("tasaf_payment.error.paa_all_held")}
+                    if held_by_pre_audit:
+                        return {'success': False, 'error': _("tasaf_payment.error.pre_audit_all_held")}
                     return {'success': False, 'error': _("tasaf_payment.error.no_eligible_accounts")}
                 if disbursement is not None and sign:
                     from tasaf_payment.disbursement import DisbursementService
@@ -713,6 +717,7 @@ class PaylistService:
                 'disbursement_code': disbursement.code if disbursement else None,
                 'skipped_on_paylist': skipped_on_paylist,
                 'held_by_paa_review': held_by_paa,
+                'held_by_pre_audit': held_by_pre_audit,
             }
 
         except Exception as exc:
@@ -805,6 +810,8 @@ class PaylistService:
                     'PAA_REVIEW': 0}
         cycle = getattr(Payroll.objects.filter(id=payroll_ids[0]).select_related('payment_cycle').first(),
                         'payment_cycle', None)
+        from tasaf_payment.findings import without_held
+        benefits, excluded['PRE_AUDIT_FINDING'] = without_held(benefits, cycle)
         hold = Hold.of(cycle)
         # Pairing payees with accounts is the costly query: run it as few times as possible.
         any_resend = destination == PaymentDestination.MUSE and resends_waiting(benefits)

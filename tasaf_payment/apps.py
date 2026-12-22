@@ -30,6 +30,11 @@ DEFAULT_CONFIG = {
     # Entity 02: Pre-audit
     "gql_pre_audit_search_perms":        ["270202"],
     "gql_run_pre_audit_perms":           ["270201"],
+    "gql_pre_audit_send_perms":          ["270203"],
+    "gql_pre_audit_answer_perms":        ["270204"],
+    "pre_audit_attachment_extensions":   ["pdf", "png", "jpg", "jpeg", "xlsx", "xls", "csv", "docx", "doc"],
+    "pre_audit_attachment_max_mb":       10,
+    "pre_audit_attachment_max_files":    5,
     # Entity 03: Paylist
     "gql_paylist_search_perms":          ["270301"],
     "gql_generate_paylist_perms":        ["270302"],
@@ -181,6 +186,11 @@ class TasafPaymentConfig(AppConfig):
     gql_approve_account_perms = None
     gql_pre_audit_search_perms = None
     gql_run_pre_audit_perms = None
+    gql_pre_audit_send_perms = None
+    gql_pre_audit_answer_perms = None
+    pre_audit_attachment_extensions = None
+    pre_audit_attachment_max_mb = None
+    pre_audit_attachment_max_files = None
     gql_paylist_search_perms = None
     gql_generate_paylist_perms = None
     gql_approve_paylist_perms = None
