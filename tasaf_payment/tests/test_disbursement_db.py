@@ -153,7 +153,7 @@ class DisbursementDbTest(DisbursementFixture):
         self.assertEqual(disbursement.status, DisbursementStatus.PENDING_APPROVAL)
         req = self.request(disbursement)
         self.assertEqual([s.label for s in req.steps.order_by('order')],
-                         ['Internal Audit clearance', 'Director of Programs', 'Executive Director',
+                         ['Director of Internal Audit clearance', 'Director of Programs', 'Executive Director',
                           'Director of Finance and Administration', 'Disbursement Manager release'])
 
     def test_the_disbursement_manager_releases_from_the_inbox_after_the_signatures(self):
@@ -276,7 +276,7 @@ class DisbursementDbTest(DisbursementFixture):
         from tasaf_payment.disbursement import DisbursementService
         disbursement = self.generate()
         self.sign(self.auditor, disbursement, approve=False, comment='Wrong household in Monduli')
-        self.assertEqual(disbursement.json_ext['returned']['step'], 'Internal Audit clearance')
+        self.assertEqual(disbursement.json_ext['returned']['step'], 'Director of Internal Audit clearance')
         item = PaylistItem.objects.filter(paylist__disbursement=disbursement, is_deleted=False).first()
         result = DisbursementService(self.maker).remove_payees(disbursement.id, [item.id], 'Wrong household')
         self.assertTrue(result['success'], result.get('error'))
