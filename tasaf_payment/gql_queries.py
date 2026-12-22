@@ -308,6 +308,7 @@ class PaylistGQLType(DjangoObjectType):
         filter_fields = {
             "id": ["exact"],
             "batch_type": ["exact"],
+            "payment_type": ["exact"],
             "destination": ["exact"],
             "status": ["exact"],
             "muse_batch_reference": ["exact", "icontains"],
