@@ -1,8 +1,8 @@
 """Money for the Payment dashboard: one payment window, its returned money, channels, FSPs and recent windows."""
-from django.db.models import Count, Sum
+from django.db.models import Count, Exists, OuterRef, Q, Sum
 from django.db.models.functions import Coalesce
 
-from tasaf_payment.area_reports import RETURN_PARTS, _items, as_number, sent_items, sent_measures
+from tasaf_payment.area_reports import RETURN_PARTS, WITHDRAWN, _items, as_number, sent_items, sent_measures
 from tasaf_payment.models import PaylistItemStatus
 
 TREND_WINDOWS = 6
@@ -10,11 +10,19 @@ WINDOW = Coalesce('paylist__payment_cycle_id', 'paylist__payroll__payment_cycle_
 
 
 def _windows(user):
-    """Windows with paylists the user can see, newest start date first."""
     from payment_cycle.models import PaymentCycle
-    ids = set(_items(user).annotate(window=WINDOW).exclude(window=None).values_list('window', flat=True).distinct())
-    sent = set(sent_items(user).annotate(window=WINDOW).filter(window__in=ids)
-               .values_list('window', flat=True).distinct())
+    from tasaf_payment.models import Paylist
+    payees = _items(user).filter(paylist_id=OuterRef('id'))
+    paylists = (Paylist.objects.filter(is_deleted=False)
+                .annotate(window=Coalesce('payment_cycle_id', 'payroll__payment_cycle_id')).exclude(window=None)
+                .filter(Exists(payees))
+                .annotate(sent=Q(muse_msg_id__gt='') & Exists(payees.exclude(WITHDRAWN)))
+                .values_list('window', 'sent'))
+    ids, sent = set(), set()
+    for window, was_sent in paylists:
+        ids.add(window)
+        if was_sent:
+            sent.add(window)
     return [{'id': str(c.id), 'code': c.code, 'start': c.start_date.isoformat(), 'sent': c.id in sent}
             for c in PaymentCycle.objects.filter(id__in=ids).order_by('-start_date', 'code')]
 
