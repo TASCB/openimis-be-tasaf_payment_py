@@ -27,8 +27,10 @@ def _members(group, params, reference_date):
             'role': link.role or '', 'recipient': link.recipient_type or '', 'active': link.is_active,
             'child': child, 'disabled': Rule.member_has_disability(person),
             'pregnant': Rule.member_is_pregnant(person, params) if params else None,
-            'primary': Rule.member_value(person, params['primary_count_field']) if params else None,
-            'secondary': Rule.member_value(person, params['secondary_count_field']) if params else None,
+            'primary': (Rule.member_school(person, 'in_primary', params['primary_count_field'])
+                        if params else None),
+            'secondary': (Rule.member_school(person, 'in_secondary', params['secondary_count_field'])
+                          if params else None),
         })
     return members
 
