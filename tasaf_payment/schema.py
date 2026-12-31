@@ -476,6 +476,10 @@ class Query(graphene.ObjectType):
         destination=graphene.String(), date_from=graphene.Date(), date_to=graphene.Date(),
         location_uuid=graphene.UUID(), export=graphene.Boolean(),
         description="RPT-01: generated payees and amounts per region, PAA, ward or village; CSV with export")
+    household_payments = graphene.Field(
+        graphene.JSONString, group_id=graphene.UUID(required=True), page=graphene.Int(), page_size=graphene.Int(),
+        export=graphene.Boolean(),
+        description="One household's payments across all its accounts, newest first; CSV with export")
     payment_reconciliation_by_area = graphene.Field(
         graphene.JSONString, level=graphene.String(), payment_cycle_id=graphene.UUID(),
         destination=graphene.String(), date_from=graphene.Date(), date_to=graphene.Date(),
@@ -1143,6 +1147,13 @@ class Query(graphene.ObjectType):
             return generation_summary(info.context.user, level, **filters)
         except AreaReportError as exc:
             raise ValueError(_(str(exc)))
+
+    def resolve_household_payments(self, info, group_id, page=0, page_size=10, export=False):
+        Query._check_permissions(info.context.user, TasafPaymentConfig.gql_reports_perms)
+        from tasaf_payment.household_payments import household_payments, household_payments_csv
+        if export:
+            return {'csv': household_payments_csv(info.context.user, group_id)}
+        return household_payments(info.context.user, group_id, page, page_size)
 
     def resolve_payment_reconciliation_by_area(self, info, level='region', export=False, **filters):
         Query._check_permissions(info.context.user, TasafPaymentConfig.gql_reports_perms)
