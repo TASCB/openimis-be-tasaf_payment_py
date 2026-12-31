@@ -46,10 +46,8 @@ def next_kind(payment_cycle_id):
 
 
 def window_payrolls(payment_cycle_id):
-    from payroll.models import Payroll
     from tasaf_payment.services import PaylistService
-    return list(Payroll.objects.filter(payment_cycle_id=payment_cycle_id, is_deleted=False,
-                                       status__in=PaylistService.ALLOWED_PAYROLL_STATUSES)
+    return list(PaylistService.disbursable_payrolls().filter(payment_cycle_id=payment_cycle_id)
                 .order_by('date_created').values_list('id', flat=True))
 
 

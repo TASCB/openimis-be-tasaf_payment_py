@@ -2,7 +2,10 @@ from tasaf_payment.models import (Disbursement, DisbursementStatus, PaylistItem,
                                   VerificationStatus)
 from tasaf_payment.tests import test_disbursement_db as base
 from tasaf_payment.window_signoff import (DROPPED, HELD, KIND_KEY, MAIN, WindowSignoffService, awaiting_release,
-                                          next_kind, summary, windows_to_sign)
+                                          next_kind, summary, window_payrolls,
+                                          windows_to_sign)
+
+CASH_METHOD = 'StrategyOfflinePayment'
 
 
 class WindowSignoffDbTest(base.DisbursementFixture):
@@ -53,6 +56,42 @@ class WindowSignoffDbTest(base.DisbursementFixture):
         items = PaylistItem.objects.filter(paylist__disbursement=disbursement, is_deleted=False)
         self.assertEqual(items.count(), preview['included'])
         self.assertEqual(set(disbursement.paylists.values_list('payroll_id', flat=True)), {self.payroll_id})
+
+    def set_method(self, method):
+        from payroll.models import Payroll
+        Payroll.objects.filter(id=self.payroll_id).update(payment_method=method)
+
+    def cash_listed(self):
+        from tasaf_payment.services import PaylistService
+        service = PaylistService(self.maker)
+        return [{p['id'] for p in rows} for rows in (service.payrolls_to_generate(),
+                                                     service.payrolls_with_payees_left())]
+
+    def test_only_cash_is_left_out(self):
+        for method in ('StrategyMusePayment', None):
+            self.set_method(method)
+            self.assertIn(self.payroll_id, window_payrolls(self.cycle_id), method)
+            for rows in self.cash_listed():
+                self.assertIn(str(self.payroll_id), rows, method)
+
+    def test_cash_is_not_offered_for_a_disbursement(self):
+        self.set_method(CASH_METHOD)
+        self.assertEqual(window_payrolls(self.cycle_id), [])
+        for rows in self.cash_listed():
+            self.assertNotIn(str(self.payroll_id), rows)
+        for counts in (True, False):
+            self.assertNotIn(str(self.cycle_id), {w['payment_cycle_id'] for w in windows_to_sign(self.maker, counts)})
+
+    def test_cash_cannot_be_generated_or_previewed(self):
+        from tasaf_payment.models import Paylist
+        from tasaf_payment.services import ALL_BATCH_TYPES, PaylistService
+        self.set_method(CASH_METHOD)
+        before = Paylist.objects.count()
+        self.assertFalse(WindowSignoffService(self.maker).prepare(self.cycle_id)['success'])
+        for result in (PaylistService(self.maker).generate_sync(self.payroll_id, 'BANK'),
+                       PaylistService(self.maker).preview_generation(self.payroll_id, ALL_BATCH_TYPES)):
+            self.assertEqual(result, {'success': False, 'error': 'tasaf_payment.error.payroll_paid_in_cash'})
+        self.assertEqual(Paylist.objects.count(), before)
 
     def test_one_open_signoff_and_one_topup_per_window(self):
         self.submit()

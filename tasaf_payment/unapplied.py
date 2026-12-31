@@ -236,7 +236,7 @@ def resend_preview(user):
                 'payrollId': key[0], 'payrollName': getattr(paylist.payroll, 'name', None),
                 'paymentCycleId': str(paylist.payment_cycle_id) if paylist.payment_cycle_id else None,
                 'batchType': paylist.batch_type, 'ready': 0, 'amount': 0.0,
-                'waitingAccount': 0, 'blocked': service.payroll_status_error(paylist.payroll_id)
+                'waitingAccount': 0, 'blocked': service.payroll_status_error(paylist.payroll_id, resend=True)
                 if paylist.payroll_id else 'No payroll'}
         if not account_cleared(item.payment_account):
             row['waitingAccount'] += 1

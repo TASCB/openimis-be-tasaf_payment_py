@@ -30,8 +30,8 @@ def _cycle_benefits(payment_cycle):
     from payroll.models import BenefitConsumption, PayrollBenefitConsumption
     from tasaf_payment.services import PaylistService
     payroll_benefits = PayrollBenefitConsumption.objects.filter(
-        payroll__payment_cycle=payment_cycle, payroll__is_deleted=False, is_deleted=False,
-        payroll__status__in=PaylistService.ALLOWED_PAYROLL_STATUSES).values('benefit_id')
+        payroll__in=PaylistService.disbursable_payrolls().filter(payment_cycle=payment_cycle),
+        is_deleted=False).values('benefit_id')
     return BenefitConsumption.objects.filter(id__in=payroll_benefits, is_deleted=False)
 
 

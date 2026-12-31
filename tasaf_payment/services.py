@@ -487,6 +487,14 @@ class PaylistService:
         self.user = user
 
     ALLOWED_PAYROLL_STATUSES = ('APPROVE_FOR_PAYMENT',)
+    CASH_METHOD = 'StrategyOfflinePayment'
+
+    @classmethod
+    def disbursable_payrolls(cls):
+        """Approved and not paid in cash; a missing method counts as MUSE."""
+        from payroll.models import Payroll
+        return Payroll.objects.filter(status__in=cls.ALLOWED_PAYROLL_STATUSES, is_deleted=False).exclude(
+            payment_method=cls.CASH_METHOD)
 
     @staticmethod
     def _resolve_destination(destination):
@@ -499,17 +507,17 @@ class PaylistService:
             return value
         return None
 
-    def payroll_status_error(self, payroll_id):
-        """Return an error string if the payroll may not be disbursed, else None."""
+    def payroll_status_error(self, payroll_id, resend=False):
+        """Return an error string if the payroll may not be disbursed, else None. Re-sends ignore the method."""
         from payroll.models import Payroll
 
         from tasaf_payment.closure import is_closed
 
-        status, payment_cycle_id = (
+        status, payment_cycle_id, method = (
             Payroll.objects.filter(id=payroll_id, is_deleted=False)
-            .values_list('status', 'payment_cycle_id')
+            .values_list('status', 'payment_cycle_id', 'payment_method')
             .first()
-        ) or (None, None)
+        ) or (None, None, None)
         if status is None:
             return _("tasaf_payment.error.payroll_not_found")
         if is_closed(payment_cycle_id):
@@ -518,6 +526,8 @@ class PaylistService:
             logger.info("PaylistService: payroll %s is %s, not approved for payment",
                         payroll_id, status)
             return _("tasaf_payment.error.payroll_not_approved")
+        if method == self.CASH_METHOD and not resend:
+            return _("tasaf_payment.error.payroll_paid_in_cash")
         return None
 
     @check_authentication
@@ -557,7 +567,7 @@ class PaylistService:
             )
             from tasaf_payment.apps import TasafPaymentConfig
 
-            status_error = self.payroll_status_error(payroll_id)
+            status_error = self.payroll_status_error(payroll_id, resend=resends_only)
             if status_error:
                 return {'success': False, 'error': status_error}
 
@@ -730,11 +740,10 @@ class PaylistService:
 
     def payrolls_to_generate(self):
         """Approved payrolls with payees not on a paylist: payees left and ready to pay, counted in the database."""
-        from payroll.models import BenefitConsumptionStatus, Payroll, PayrollBenefitConsumption
+        from payroll.models import BenefitConsumptionStatus, PayrollBenefitConsumption
         from tasaf_payment.carryover import carried_q
         from tasaf_payment.paa import excluded_beneficiaries, released_districts, review_required
-        payrolls = list(Payroll.objects.filter(status__in=self.ALLOWED_PAYROLL_STATUSES, is_deleted=False)
-                        .select_related('payment_cycle').order_by('-date_created'))
+        payrolls = list(self.disbursable_payrolls().select_related('payment_cycle').order_by('-date_created'))
         if not payrolls:
             return []
         pending = PayrollBenefitConsumption.objects.filter(
@@ -759,13 +768,13 @@ class PaylistService:
 
     def payrolls_with_payees_left(self):
         """The payrolls payrolls_to_generate lists, without counting: one EXISTS each, for a quick first list."""
-        from payroll.models import BenefitConsumptionStatus, Payroll, PayrollBenefitConsumption
+        from payroll.models import BenefitConsumptionStatus, PayrollBenefitConsumption
         left = PayrollBenefitConsumption.objects.filter(
             payroll_id=OuterRef('id'), is_deleted=False,
             benefit__status=BenefitConsumptionStatus.ACCEPTED, benefit__is_deleted=False,
         ).filter(~Exists(benefits_on_a_paylist().filter(benefit_consumption_id=OuterRef('benefit_id'))))
-        payrolls = (Payroll.objects.filter(status__in=self.ALLOWED_PAYROLL_STATUSES, is_deleted=False)
-                    .filter(Exists(left)).select_related('payment_cycle').order_by('-date_created'))
+        payrolls = (self.disbursable_payrolls().filter(Exists(left))
+                    .select_related('payment_cycle').order_by('-date_created'))
         return [_payroll_row(payroll) for payroll in payrolls]
 
     @check_authentication
